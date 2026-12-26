@@ -29,7 +29,7 @@ This project is being actively optimized by **Ernesto "Beats"** with a primary f
 
 ## 🚀 Instant Installation
 
-**Prerequisites:** Matrix IPTV CLI requires **MPV Player** (for video) and **Node.js** (for the CLI).
+**Prerequisite:** Matrix IPTV CLI requires **MPV Player** (for video). Node.js is *not* required — releases are standalone binaries published on GitHub.
 
 #### **Don't have MPV Player?**
 
@@ -37,32 +37,33 @@ This project is being actively optimized by **Ernesto "Beats"** with a primary f
 - **Mac:** `brew install mpv`
 - **Linux:** `sudo apt install mpv`
 
-#### **Don't have Node.js?**
+### **One-Click Install (Recommended)**
 
-- **Windows:** `winget install OpenJS.NodeJS`
-- **Mac:** `brew install node`
-- **Linux:** `sudo apt install nodejs npm`
+#### **Windows**
 
-### **Instant NPX Run (Recommended)**
+```powershell
+powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/officebeats/matrix-iptv/main/install.ps1 | iex"
+```
 
-If you have Node.js installed, the fastest install-and-run command is:
+#### **Mac & Linux**
+
+```bash
+curl -sSL https://raw.githubusercontent.com/officebeats/matrix-iptv/main/install.sh -o install_matrix.sh && bash install_matrix.sh && rm install_matrix.sh
+```
+
+Or download the binary for your platform directly from
+[GitHub Releases](https://github.com/officebeats/matrix-iptv/releases/latest).
+
+### **npm (legacy, optional)**
+
+Releases are GitHub-first and no longer depend on npm. The legacy npm
+packages (`matrix-iptv`, `@officebeats/matrix-iptv-cli`) are published only
+occasionally and may lag the latest GitHub release:
 
 ```bash
 npx matrix-iptv
-```
-
-### **Global NPM Install**
-
-If you have Node.js installed, this is the easiest way to stay updated:
-
-```bash
+# or
 npm install -g matrix-iptv
-```
-
-Legacy package name still works:
-
-```bash
-npm install -g @officebeats/matrix-iptv-cli
 ```
 
 ### **Updating**
@@ -103,24 +104,7 @@ When the version diff looks right, execute the full release flow:
 npm run release:update -- 4.0.21 --execute
 ```
 
-That will sync both npm package versions, commit, push `main`, create tag `v4.0.21`, and let GitHub Actions build binaries, create the GitHub release, and publish both npm packages.
-
-<details>
-<summary><strong>🚀 One-Click Install Scripts (Click to Expand)</strong></summary>
-
-#### **Windows**
-
-```powershell
-powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/officebeats/matrix-iptv/main/install.ps1 | iex"
-```
-
-#### **Mac & Linux**
-
-```bash
-curl -sSL https://raw.githubusercontent.com/officebeats/matrix-iptv/main/install.sh -o install_matrix.sh && bash install_matrix.sh && rm install_matrix.sh
-```
-
-</details>
+That will sync the package versions, commit, push `main`, create tag `v4.0.21`, and let GitHub Actions build binaries and create the GitHub release. npm publishing is optional and never blocks a release (manual `workflow_dispatch` with `publish_npm=true`).
 
 ---
 
