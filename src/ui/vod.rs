@@ -66,6 +66,7 @@ pub fn render_vod_view(f: &mut Frame, app: &mut App, area: Rect) {
 }
 
 pub fn render_vod_streams_pane(f: &mut Frame, app: &mut App, area: Rect) {
+    app.area_streams = area;
     let visible_height = area.height.saturating_sub(3) as usize;
     let (start, end) = visible_window(
         app.selected_vod_stream_index,
@@ -81,11 +82,15 @@ pub fn render_vod_streams_pane(f: &mut Frame, app: &mut App, area: Rect) {
         .skip(start)
         .take(end - start)
         .map(|(idx, s)| {
-            let parsed = if let Some(ref cached) = s.cached_parsed {
-                cached.as_ref().clone()
+            let parsed_owned;
+            let parsed = if let Some(cached) = &s.cached_parsed {
+                cached.as_ref()
             } else {
-                crate::parser::parse_stream(&s.name, app.session.provider_timezone.as_deref())
+                parsed_owned =
+                    crate::parser::parse_stream(&s.name, app.session.provider_timezone.as_deref());
+                &parsed_owned
             };
+            let parsed = parsed;
 
             // 0. Index Number
             let num_cell = Cell::from(format!("{:>3}", idx + 1)).style(Style::default().fg(TEXT_DIM));
@@ -114,7 +119,11 @@ pub fn render_vod_streams_pane(f: &mut Frame, app: &mut App, area: Rect) {
             let title_cell = Cell::from(Line::from(title_spans));
 
             // 3. Year
-            let year_str = parsed.year.map(|y| format!("({})", y)).unwrap_or_default();
+            let year_str = parsed
+                .year
+                .as_ref()
+                .map(|y| format!("({})", y))
+                .unwrap_or_default();
             let year_cell = Cell::from(year_str).style(Style::default().fg(Color::LightBlue));
 
             // 4. Rating
@@ -133,7 +142,12 @@ pub fn render_vod_streams_pane(f: &mut Frame, app: &mut App, area: Rect) {
         })
         .collect();
 
-    let title = "movies";
+    let title = format!(
+        "movies · {} / {}",
+        crate::ui::panes::fmt_count(selected + 1),
+        crate::ui::panes::fmt_count(app.vod_streams.len())
+    );
+    let title = title.as_str();
     let is_active = app.active_pane == Pane::Streams;
     let border_color = if is_active { SOFT_GREEN } else { DARK_GREEN };
     let inner_area =
@@ -174,6 +188,7 @@ pub fn render_vod_streams_pane(f: &mut Frame, app: &mut App, area: Rect) {
     let mut table_state = TableState::default();
     table_state.select(Some(selected - start));
     f.render_stateful_widget(table, inner_area, &mut table_state);
+    crate::ui::panes::render_list_scrollbar(f, inner_area, app.vod_streams.len(), selected);
 }
 
 pub fn render_vod_details_pane(f: &mut Frame, app: &mut App, area: Rect) {

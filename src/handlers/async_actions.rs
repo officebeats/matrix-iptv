@@ -371,6 +371,9 @@ pub async fn handle_async_action(
                     .insert(cat_id.clone(), wrapped.clone());
             }
             app.all_streams = wrapped.clone();
+            app.selected_stream_index = 0;
+            app.stream_list_state
+                .select(if wrapped.is_empty() { None } else { Some(0) });
 
             // Navigate if we are in a selection screen
             if app.current_screen == CurrentScreen::Categories {
@@ -1035,7 +1038,17 @@ pub async fn handle_async_action(
                 }
             });
         }
-        AsyncAction::SeriesInfoLoaded(info) => {
+        AsyncAction::SeriesInfoLoaded(for_id, info) => {
+            // Stale guard: a slow response for a series the user has already
+            // navigated away from must never overwrite the current one.
+            if app.current_screen == CurrentScreen::SeriesStreams {
+                if let Some(sel) = app.series_streams.get(app.selected_series_stream_index) {
+                    if crate::api::get_id_str(&sel.stream_id) != for_id {
+                        app.session.state_loading = false;
+                        return;
+                    }
+                }
+            }
             app.current_series_info = Some(info.clone());
             app.session.state_loading = false;
             let mut episodes = Vec::new();
@@ -1068,7 +1081,15 @@ pub async fn handle_async_action(
             }
             app.session.state_loading = false;
         }
-        AsyncAction::VodInfoLoaded(info) => {
+        AsyncAction::VodInfoLoaded(for_id, info) => {
+            // Stale guard (see SeriesInfoLoaded).
+            if app.current_screen == CurrentScreen::VodStreams {
+                if let Some(sel) = app.vod_streams.get(app.selected_vod_stream_index) {
+                    if crate::api::get_id_str(&sel.stream_id) != for_id {
+                        return;
+                    }
+                }
+            }
             app.current_vod_info = Some(info);
             app.session.state_loading = false;
         }
@@ -1270,7 +1291,9 @@ pub fn spawn_live_scan(app: &App, tx: &mpsc::Sender<AsyncAction>) {
                 )))
                 .await;
 
-            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+            // Concurrency 4 (was 8): providers with max_connections=1 and
+            // anti-spam rate limits punish parallel category scans.
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
             let mut set = tokio::task::JoinSet::new();
 
             for (cat_id, c_name) in &cat_info {
@@ -1407,7 +1430,7 @@ pub fn spawn_live_scan(app: &App, tx: &mpsc::Sender<AsyncAction>) {
         // ── SLOW PATH ────────────────────────────────────────────────────────────
         // Fallback: sequential per-category scan when bulk ALL is unsupported.
         let total_cats = cat_info.len();
-        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
         let mut all_streams = Vec::new();
 
         for (i, (cat_id, cat_name)) in cat_info.into_iter().enumerate() {

@@ -245,6 +245,33 @@ fn render_normal_footer(f: &mut Frame, app: &App, area: Rect) {
         _ => {}
     }
 
+    // Live mpv player chip (real IPC state, not process liveness)
+    if let Some(ps) = &app.player_status {
+        use crate::player::PlaybackState;
+        let (glyph, color) = match ps {
+            PlaybackState::Playing => ("▶", crate::ui::colors::SUCCESS),
+            PlaybackState::Buffering | PlaybackState::Loading | PlaybackState::Launching => {
+                ("◐", crate::ui::colors::WARNING)
+            }
+            PlaybackState::Paused => ("⏸", crate::ui::colors::WARNING),
+            PlaybackState::Error(_) => ("✖", crate::ui::colors::ERROR_C),
+            _ => ("■", TEXT_DIM),
+        };
+        let mut label = format!(" {} mpv {} ", glyph, ps.label());
+        if let Some(t) = &app.player_title {
+            let short: String = t.chars().take(22).collect();
+            label = format!(" {} {} · {} ", glyph, ps.label(), short);
+        }
+        if let PlaybackState::Error(e) = ps {
+            let short: String = e.chars().take(24).collect();
+            label = format!(" ✖ mpv {} ", short);
+        }
+        right_spans.insert(
+            0,
+            Span::styled(label, Style::default().fg(color)),
+        );
+    }
+
     // Add connection status indicator
     let status_indicator = if app.session.is_connected() {
         Span::styled(" ● ", Style::default().fg(crate::ui::colors::SUCCESS))
@@ -270,7 +297,7 @@ fn render_normal_footer(f: &mut Frame, app: &App, area: Rect) {
     // Split inner area: left for key hints, right for page indicator
     let bar_chunks = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(0), Constraint::Length(20)])
+        .constraints([Constraint::Min(0), Constraint::Length(48)])
         .split(bar_inner);
 
     let p = Paragraph::new(Line::from(spans)).alignment(Alignment::Left);

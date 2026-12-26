@@ -176,6 +176,17 @@ async fn main() -> Result<(), anyhow::Error> {
         }
     });
 
+    // Surface real mpv version in dependency check output path (warn-only).
+    if let Some(v) = player::Player::mpv_version() {
+        if v < player::Player::MIN_MPV {
+            eprintln!(
+                "Warning: mpv {}.{}.{} is older than the verified minimum {}.{}.{}; playback flags may misbehave. Please update mpv.",
+                v.0, v.1, v.2,
+                player::Player::MIN_MPV.0, player::Player::MIN_MPV.1, player::Player::MIN_MPV.2
+            );
+        }
+    }
+
     let res = run_app(&mut terminal, &mut app, &player, tx, &mut rx).await;
 
     // Restore Terminal
@@ -236,37 +247,71 @@ async fn run_app<B: ratatui::backend::Backend>(
     tx: mpsc::Sender<AsyncAction>,
     rx: &mut mpsc::Receiver<AsyncAction>,
 ) -> io::Result<Option<i32>> {
+    // Event-driven redraw: draw only when state changed (input, async
+    // result, player state, or an animation/loading tick). A static catalog
+    // screen costs ~0% CPU; previously this loop redrew at ~30-60fps forever.
+    let mut dirty = true;
     loop {
         if app.needs_stream_refresh {
             app.refresh_streams_from_cache();
-            app.needs_stream_refresh = false;
+            // refresh defers itself while category debounce is running
+            dirty = true;
         }
 
-        // Debounce expired: the full UI projection is now zero-cost and renders immediately.
+        // Mirror live mpv IPC state into the app for the footer chip.
+        {
+            let ps = player.playback_state();
+            let pt = player.media_title();
+            let new_status = if matches!(ps, player::PlaybackState::Idle) {
+                None
+            } else {
+                Some(ps)
+            };
+            if app.player_status != new_status || app.player_title != pt {
+                app.player_status = new_status;
+                app.player_title = pt;
+                dirty = true;
+            }
+        }
 
-        terminal
-            .draw(|f| ui::ui(f, app))
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        if dirty {
+            terminal
+                .draw(|f| ui::ui(f, app))
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            dirty = false;
+        }
 
         // Handle Ctrl+L clear request
         if app.needs_clear {
             let _ = terminal.clear();
             app.needs_clear = false;
+            dirty = true;
         }
 
         // 1. Check for Async Actions (Non-blocking)
+        let mut got_action = false;
         while let Ok(action) = rx.try_recv() {
+            got_action = true;
             handlers::async_actions::handle_async_action(app, action, &tx).await;
+        }
+        if got_action {
+            dirty = true;
         }
 
         // 1.1 Process lazy category loads
         while let Some(action) = app.pending_lazy_loads.pop_front() {
+            dirty = true;
             handlers::async_actions::handle_async_action(app, action, &tx).await;
         }
 
-        app.session.loading_tick = app.session.loading_tick.wrapping_add(1);
+        if app.session.state_loading || app.show_matrix_rain {
+            app.session.loading_tick = app.session.loading_tick.wrapping_add(1);
+        }
 
-        // 1.5 Batch EPG Fetching — prefetch for all visible streams, not just the focused one
+        // 1.5 Focused-only EPG fetch. The old batch prefetched up to 40
+        // streams per scroll stop — on a max_connections=1 provider that is
+        // spam. Now: 1 request, only after the selection settles 400ms,
+        // cached (including empty results) so revisits cost nothing.
         if app.current_screen == CurrentScreen::Streams
             && app.active_pane == Pane::Streams
             && !app.streams.is_empty()
@@ -276,47 +321,24 @@ async fn run_app<B: ratatui::backend::Backend>(
                 app.last_focused_stream_id = Some(focused_id.clone());
                 app.focus_timestamp = Some(std::time::Instant::now());
             } else if let Some(ts) = app.focus_timestamp {
-                if ts.elapsed().as_millis() >= 200 {
+                if ts.elapsed().as_millis() >= 400 {
                     app.focus_timestamp = None;
-
-                    // Collect all visible stream IDs that aren't already cached
-                    let mut uncached_ids: Vec<String> = Vec::new();
-                    let visible_count = 40.min(app.streams.len()); // Fetch up to 40 visible
-                    let start = app.selected_stream_index.saturating_sub(20);
-                    let end = (start + visible_count).min(app.streams.len());
-
-                    for i in start..end {
-                        let sid = get_id_str(&app.streams[i].stream_id);
-                        if !app.epg_cache.contains_key(&sid) {
-                            uncached_ids.push(sid);
-                        }
-                    }
-
-                    // Also ensure the focused stream is included
-                    if !app.epg_cache.contains_key(&focused_id)
-                        && !uncached_ids.contains(&focused_id)
-                    {
-                        uncached_ids.insert(0, focused_id.clone());
-                    }
-
-                    if !uncached_ids.is_empty() {
+                    if !app.epg_cache.contains_key(&focused_id) {
                         if let Some(client) = &app.session.current_client {
                             let client = client.clone();
                             let tx = tx.clone();
+                            let fid = focused_id.clone();
                             tokio::spawn(async move {
-                                let mut results = Vec::new();
-                                // Fetch EPG sequentially (avoids server hammering)
-                                for sid in uncached_ids {
-                                    if let Ok(epg) = client.get_short_epg(&sid).await {
-                                        if let Some(now_playing) = epg.epg_listings.first() {
-                                            results.push((sid, now_playing.title.clone()));
-                                        }
-                                    }
-                                }
-
-                                if !results.is_empty() {
-                                    let _ = tx.send(AsyncAction::EpgBatchLoaded(results)).await;
-                                }
+                                let title = match client.get_short_epg(&fid).await {
+                                    Ok(epg) => epg
+                                        .epg_listings
+                                        .first()
+                                        .map(|l| l.title.clone())
+                                        .unwrap_or_default(),
+                                    Err(_) => String::new(),
+                                };
+                                // Empty string = cached "no EPG", never refetched.
+                                let _ = tx.send(AsyncAction::EpgLoaded(fid, title)).await;
                             });
                         }
                     }
@@ -339,7 +361,15 @@ async fn run_app<B: ratatui::backend::Backend>(
 
             if let Some(stream) = focused_stream {
                 let focused_id = get_id_str(&stream.stream_id);
-                if stream.latency_ms.is_none() {
+                // Provider politeness: never probe a stream URL while mpv is
+                // playing (a 1-connection account would see this as a second
+                // stream), and never re-probe a stream we already measured.
+                let already_measured = stream.latency_ms.is_some()
+                    || app
+                        .sports
+                        .stream_health_cache
+                        .contains_key(&focused_id);
+                if !already_measured && !player.is_running() {
                     if let Some(client) = &app.session.current_client {
                         let client = client.clone();
                         let tx = tx.clone();
@@ -350,11 +380,15 @@ async fn run_app<B: ratatui::backend::Backend>(
                         // We use a small delay to avoid spamming while scrolling
                         if app.focus_timestamp.is_none() {
                             app.focus_timestamp = Some(std::time::Instant::now());
-                        } else if app.focus_timestamp.unwrap().elapsed().as_millis() >= 1000 {
+                        } else if app.focus_timestamp.unwrap().elapsed().as_millis() >= 1500 {
                             app.focus_timestamp = None; // Reset
                             tokio::spawn(async move {
                                 let start = std::time::Instant::now();
+                                // UA is mandatory: some providers (e.g. Mega)
+                                // reset connections from UA-less clients, which
+                                // used to fake a 5000ms latency reading.
                                 let req_client = reqwest::Client::builder()
+                                    .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
                                     .timeout(std::time::Duration::from_secs(3))
                                     .build()
                                     .unwrap_or_default();
@@ -399,7 +433,7 @@ async fn run_app<B: ratatui::backend::Backend>(
                         let fid = focused_id.clone();
                         tokio::spawn(async move {
                             if let Ok(info) = client.get_vod_info(&fid).await {
-                                let _ = tx.send(AsyncAction::VodInfoLoaded(info)).await;
+                                let _ = tx.send(AsyncAction::VodInfoLoaded(fid, info)).await;
                             }
                         });
                     }
@@ -426,7 +460,7 @@ async fn run_app<B: ratatui::backend::Backend>(
                         let fid = focused_id.clone();
                         tokio::spawn(async move {
                             if let Ok(info) = client.get_series_info(&fid).await {
-                                let _ = tx.send(AsyncAction::SeriesInfoLoaded(info)).await;
+                                let _ = tx.send(AsyncAction::SeriesInfoLoaded(fid, info)).await;
                             }
                         });
                     }
@@ -455,10 +489,12 @@ async fn run_app<B: ratatui::backend::Backend>(
                             tokio::spawn(async move {
                                 if is_series {
                                     if let Ok(info) = client.get_series_info(&fid).await {
-                                        let _ = tx.send(AsyncAction::SeriesInfoLoaded(info)).await;
+                                        let _ = tx
+                                            .send(AsyncAction::SeriesInfoLoaded(fid, info))
+                                            .await;
                                     }
                                 } else if let Ok(info) = client.get_vod_info(&fid).await {
-                                    let _ = tx.send(AsyncAction::VodInfoLoaded(info)).await;
+                                    let _ = tx.send(AsyncAction::VodInfoLoaded(fid, info)).await;
                                 }
                             });
                         }
@@ -623,9 +659,25 @@ async fn run_app<B: ratatui::backend::Backend>(
             }
         }
 
-        // 2. Non-blocking input polling & event queue draining
-        // Drains all pending key repeats before rendering, eliminating scroll lag and overshoot
-        if event::poll(Duration::from_millis(0))? {
+        // 2. Block on input with a wake timeout sized to pending work:
+        // animation/loading ticks fast, debounce timers mid, a static
+        // screen parks for 250ms and redraws nothing on wake.
+        let animating = app.session.state_loading || app.show_matrix_rain;
+        let debounce_pending = app.focus_timestamp.is_some()
+            || app.is_navigating_categories
+            || app.needs_stream_refresh;
+        let player_active = app.player_status.is_some();
+        let wake = if animating {
+            Duration::from_millis(33)
+        } else if debounce_pending || player_active {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(250)
+        };
+        if event::poll(wake)? {
+            dirty = true;
+            // Drain all pending key repeats before rendering: coalesces a
+            // held arrow key into one state update + one frame, no overshoot.
             let mut drained_events = 0;
             while event::poll(Duration::from_millis(0))? && drained_events < 64 {
                 drained_events += 1;
@@ -644,14 +696,10 @@ async fn run_app<B: ratatui::backend::Backend>(
                     _ => {}
                 }
             }
-        } else {
-            // Only sleep when idle (no pending user inputs in buffer)
-            let timeout_ms = if app.session.state_loading || app.show_matrix_rain {
-                16
-            } else {
-                33
-            };
-            tokio::time::sleep(Duration::from_millis(timeout_ms)).await;
+        } else if animating {
+            // Animation/loading tick: advance blink/spinner and redraw.
+            dirty = true;
         }
+        // Idle wake with nothing pending: loop without drawing.
     }
 }

@@ -1,5 +1,34 @@
 # IPTV App Changes Summary
 
+## Date: 2026-12-26 (v4.3.17)
+
+### Changes Implemented
+
+#### 1. Navigation Reliability (three long-standing bugs fixed)
+- Arrow/vim navigation could appear dead in the Live list: `update_search()` reset the selection to row 0 on every call (including background ingestion). Selection now resets only when the query changes.
+- PageDown/PageUp and Ctrl+D/U half-page jumps moved exactly 1 row because pane areas were only ever set in tests. Panes now record their real areas during rendering.
+- Selection desync after Esc/reload (widget state `None`) reset every keypress to row 0. Navigation now derives position from the authoritative index.
+
+#### 2. Event-Driven Rendering & Table Polish
+- The main loop now redraws only when state changes (input, async results, player state, animation ticks). A static screen costs ~0% CPU instead of redrawing at 30-60fps.
+- Stream/VOD/Series/Search panes gained thin scrollbars and numeric position readouts (`streams · 34 / 28,741`).
+- Removed the 1000-item cap on base lists — the full catalog is navigable.
+- Per-row render cost cut: borrowed parse metadata, single score lookup per row, char-boundary-safe title truncation (byte slicing could panic on international titles).
+
+#### 3. Real-Time MPV Status
+- New mpv JSON-IPC monitor drives a live `PlaybackState` (Launching / Loading / Buffering / Playing / Paused / Ended / Error) shown as a footer chip. "Playing" is no longer inferred from process liveness after 2s.
+- mpv version is parsed at startup with a verified minimum (0.37); per-play unique IPC socket; conflicting flags removed (`keep-open`, duplicate `video-sync`/UA); log file moved to the temp dir.
+
+#### 4. Provider-Friendly Request Behavior
+- EPG prefetch reduced from up to 40 requests per scroll stop to one focused, cached request per settled selection.
+- Stream health probes no longer run while mpv is playing, are cached per stream, and send a browser User-Agent (some providers reset UA-less connections, faking 5000ms latency).
+- Category scan concurrency reduced 8 -> 4; stale VOD/Series info responses can no longer overwrite the current selection.
+
+#### 5. Build
+- openssl updated (0.10.83 / openssl-sys 0.9.119) so the project builds against OpenSSL 4.
+
+---
+
 ## Date: 2026-08-24 (v4.3.16)
 
 ### Changes Implemented

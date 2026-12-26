@@ -290,7 +290,7 @@ pub fn handle_mouse_event(app: &mut App, mouse: MouseEvent, tx: &mpsc::Sender<As
                                             match client.get_series_info(&id).await {
                                                 Ok(info) => {
                                                     let _ = tx_cloned
-                                                        .send(AsyncAction::SeriesInfoLoaded(info))
+                                                        .send(AsyncAction::SeriesInfoLoaded(id, info))
                                                         .await;
                                                 }
                                                 Err(e) => {

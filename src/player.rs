@@ -35,6 +35,38 @@ impl StreamFormat {
     }
 }
 
+/// Real-time playback state, driven by mpv IPC events (not process liveness).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub enum PlaybackState {
+    #[default]
+    Idle,
+    Launching,
+    Loading,
+    Buffering,
+    Playing,
+    Paused,
+    Ended,
+    Error(String),
+}
+
+impl PlaybackState {
+    pub fn label(&self) -> String {
+        match self {
+            PlaybackState::Idle => "idle".to_string(),
+            PlaybackState::Launching => "launching".to_string(),
+            PlaybackState::Loading => "loading".to_string(),
+            PlaybackState::Buffering => "buffering".to_string(),
+            PlaybackState::Playing => "playing".to_string(),
+            PlaybackState::Paused => "paused".to_string(),
+            PlaybackState::Ended => "ended".to_string(),
+            PlaybackState::Error(e) => format!("error: {}", e),
+        }
+    }
+    pub fn is_active(&self) -> bool {
+        !matches!(self, PlaybackState::Idle | PlaybackState::Ended)
+    }
+}
+
 #[derive(Clone)]
 pub struct Player {
     #[cfg(not(target_arch = "wasm32"))]
@@ -43,6 +75,12 @@ pub struct Player {
     ipc_path: Arc<Mutex<Option<PathBuf>>>,
     #[cfg(not(target_arch = "wasm32"))]
     last_error: Arc<Mutex<Option<String>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    state: Arc<Mutex<PlaybackState>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    media_title: Arc<Mutex<Option<String>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    ipc_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -117,12 +155,194 @@ impl Player {
                 process: Arc::new(Mutex::new(None)),
                 ipc_path: Arc::new(Mutex::new(None)),
                 last_error: Arc::new(Mutex::new(None)),
+                state: Arc::new(Mutex::new(PlaybackState::Idle)),
+                media_title: Arc::new(Mutex::new(None)),
+                ipc_task: Arc::new(Mutex::new(None)),
             }
         }
         #[cfg(target_arch = "wasm32")]
         {
             Self {}
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn playback_state(&self) -> PlaybackState {
+        self.state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(PlaybackState::Idle)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn playback_state(&self) -> PlaybackState {
+        PlaybackState::Idle
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_state(&self, s: PlaybackState) {
+        if let Ok(mut g) = self.state.lock() {
+            *g = s;
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn media_title(&self) -> Option<String> {
+        self.media_title.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Parse `mpv --version`; returns (major, minor, patch) if detectable.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn mpv_version() -> Option<(u32, u32, u32)> {
+        let path = crate::setup::get_mpv_path()?;
+        let out = Command::new(&path).arg("--version").output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let first = text.lines().next()?;
+        // "mpv v0.42.0 Copyright ..." / "mpv 0.42.0 ..."
+        let tok = first.split_whitespace().nth(1)?;
+        let ver = tok.trim_start_matches('v');
+        let mut parts = ver.split('.');
+        Some((
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next().and_then(|p| p.parse().ok()).unwrap_or(0),
+        ))
+    }
+
+    /// Minimum mpv this build's flag set is verified against.
+    pub const MIN_MPV: (u32, u32, u32) = (0, 37, 0);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn mpv_meets_minimum() -> bool {
+        Self::mpv_version()
+            .map(|v| v >= Self::MIN_MPV)
+            .unwrap_or(false)
+    }
+
+    /// Start the mpv JSON-IPC monitor: observes pause / paused-for-cache /
+    /// core-idle / eof-reached and file lifecycle events, keeping
+    /// `playback_state()` truthful in real time.
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
+    fn start_ipc_monitor(&self, path: PathBuf) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixStream;
+
+        let state = self.state.clone();
+        let title = self.media_title.clone();
+        let handle = tokio::spawn(async move {
+            // mpv creates the socket shortly after spawn; retry briefly.
+            let mut stream = None;
+            for _ in 0..50 {
+                if let Ok(s) = UnixStream::connect(&path).await {
+                    stream = Some(s);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let Some(stream) = stream else {
+                if let Ok(mut g) = state.lock() {
+                    if matches!(*g, PlaybackState::Launching | PlaybackState::Loading) {
+                        *g = PlaybackState::Error("mpv IPC unavailable".into());
+                    }
+                }
+                return;
+            };
+            let (read_half, mut write_half) = stream.into_split();
+            for (id, prop) in [
+                (1, "pause"),
+                (2, "paused-for-cache"),
+                (3, "core-idle"),
+                (4, "eof-reached"),
+                (5, "media-title"),
+            ] {
+                let cmd = format!(
+                    "{{\"command\":[\"observe_property\",{},\"{}\"]}}\n",
+                    id, prop
+                );
+                if write_half.write_all(cmd.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+            let mut lines = BufReader::new(read_half).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                let set = |s: PlaybackState| {
+                    if let Ok(mut g) = state.lock() {
+                        *g = s;
+                    }
+                };
+                match v.get("event").and_then(|e| e.as_str()) {
+                    Some("file-loaded") => set(PlaybackState::Loading),
+                    Some("playback-restart") => set(PlaybackState::Playing),
+                    Some("end-file") => {
+                        match v.get("reason").and_then(|r| r.as_str()) {
+                            Some("error") => set(PlaybackState::Error(
+                                v.get("file_error")
+                                    .and_then(|e| e.as_str())
+                                    .unwrap_or("playback error")
+                                    .to_string(),
+                            )),
+                            Some("quit") => set(PlaybackState::Idle),
+                            _ => set(PlaybackState::Ended),
+                        }
+                    }
+                    Some("property-change") => {
+                        let name = v.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                        let data = &v["data"];
+                        match name {
+                            "pause" if data.as_bool() == Some(true) => set(PlaybackState::Paused),
+                            "pause" if data.as_bool() == Some(false) => set(PlaybackState::Playing),
+                            "paused-for-cache" if data.as_bool() == Some(true) => {
+                                set(PlaybackState::Buffering)
+                            }
+                            "paused-for-cache" if data.as_bool() == Some(false) => {
+                                set(PlaybackState::Playing)
+                            }
+                            "core-idle" if data.as_bool() == Some(true) => {
+                                let cur = state
+                                    .lock()
+                                    .map(|g| g.clone())
+                                    .unwrap_or(PlaybackState::Idle);
+                                if matches!(cur, PlaybackState::Launching) {
+                                    set(PlaybackState::Loading);
+                                }
+                            }
+                            "eof-reached" if data.as_bool() == Some(true) => {
+                                set(PlaybackState::Ended)
+                            }
+                            "media-title" => {
+                                if let Some(t) = data.as_str() {
+                                    if let Ok(mut g) = title.lock() {
+                                        *g = Some(t.to_string());
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Socket closed: mpv exited on its own.
+            if let Ok(mut g) = state.lock() {
+                if g.is_active() {
+                    *g = PlaybackState::Ended;
+                }
+            }
+        });
+        if let Ok(mut g) = self.ipc_task.lock() {
+            if let Some(old) = g.replace(handle) {
+                old.abort();
+            }
+        }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
+    fn start_ipc_monitor(&self, _path: PathBuf) {
+        // Named-pipe IPC not wired on Windows; state falls back to
+        // process-liveness in wait_for_playback.
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -338,12 +558,16 @@ impl Player {
             )
         })?;
 
-        // Create a unique IPC path for this session
+        self.set_state(PlaybackState::Launching);
+        // Unique IPC path per play (pid alone collides after a crash leaves
+        // a stale socket behind, which makes mpv fail to bind).
         let pipe_name = if cfg!(target_os = "windows") {
-            format!("\\\\.\\pipe\\mpv_ipc_{}", std::process::id())
+            format!("\\\\.\\pipe\\mpv_ipc_{}_{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0))
         } else {
-            format!("/tmp/mpv_ipc_{}", std::process::id())
+            format!("/tmp/mpv_ipc_{}_{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0))
         };
+        #[cfg(not(target_os = "windows"))]
+        let _ = std::fs::remove_file(&pipe_name);
 
         let mut cmd = Command::new(&mpv_path);
 
@@ -365,12 +589,16 @@ impl Player {
            .arg("--osc=yes")
            .arg("--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
 
-        // Apply smooth motion interpolation if enabled
+        // Exactly one video-sync mode: display-resample is required for
+        // interpolation; the optimized block used to also pass
+        // --video-sync=audio, silently cancelling smooth motion.
         if smooth_motion {
-            cmd.arg("--video-sync=display-resample") // Smooth motion sync (required for interpolation)
-                .arg("--interpolation=yes") // Frame generation / motion smoothing
-                .arg("--tscale=linear") // Soap opera effect - smooth motion blending
-                .arg("--tscale-clamp=0.0"); // Allow full blending for maximum smoothness
+            cmd.arg("--video-sync=display-resample")
+                .arg("--interpolation=yes")
+                .arg("--tscale=linear")
+                .arg("--tscale-clamp=0.0");
+        } else if !use_default_mpv {
+            cmd.arg("--video-sync=audio");
         }
 
         // Only apply optimizations if not using default MPV settings
@@ -383,8 +611,6 @@ impl Player {
                .arg("--demuxer-thread=yes")
                .arg("--cache-pause=yes") // Let MPV buffer gracefully instead of stuttering
                .arg("--network-timeout=60")
-               .arg("--keep-open=yes")
-               .arg("--video-sync=audio")
                .arg("--stream-lavf-o=reconnect=1,reconnect_at_eof=1,reconnect_streamed=1,reconnect_delay_max=5,multiple_requests=1")
                .arg("--demuxer-lavf-o=analyzeduration=3000000,probesize=3000000,fflags=+genpts+igndts")
                .arg("--ytdl=no")
@@ -399,14 +625,14 @@ impl Player {
             }
         }
 
-        // Common settings for both modes
+        // Common settings for both modes (one UA, one keep-open, log in temp dir)
+        let log_path = std::env::temp_dir().join("matrix-iptv-mpv.log");
         cmd.arg("--msg-level=all=no")
            .arg("--term-status-msg=no")
            .arg("--input-terminal=no")
            .arg("--terminal=no")
-           .arg("--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
            .arg("--keep-open=no")
-           .arg("--log-file=mpv_playback.log")
+           .arg(format!("--log-file={}", log_path.display()))
            .arg(format!("--input-ipc-server={}", pipe_name));
 
         // Disconnect from terminal input/output to prevent hotkey conflicts
@@ -432,6 +658,8 @@ impl Player {
                         .map_err(|e| anyhow::anyhow!("Failed to lock IPC path mutex: {}", e))?;
                     *ipc_guard = Some(PathBuf::from(&pipe_name));
                 }
+                self.set_state(PlaybackState::Loading);
+                self.start_ipc_monitor(PathBuf::from(&pipe_name));
                 Ok(())
             }
             Err(e) => {
@@ -510,7 +738,9 @@ impl Player {
 
     /// Read the last few lines of the player logs to find errors
     pub fn get_last_error_from_log(&self) -> Option<String> {
-        let logs = ["mpv_playback.log", "vlc_playback.log"];
+        let tmp_log = std::env::temp_dir().join("matrix-iptv-mpv.log");
+        let logs = [tmp_log.to_string_lossy().to_string(), "mpv_playback.log".to_string(), "vlc_playback.log".to_string()];
+        let logs: Vec<&str> = logs.iter().map(|s| s.as_str()).collect();
 
         for log_file in logs {
             if let Ok(content) = std::fs::read_to_string(log_file) {
@@ -550,8 +780,9 @@ impl Player {
         }
     }
 
-    /// Wait for MPV to actually start playing by polling process status
-    /// Returns Ok(true) if playback confirmed, Ok(false) if process died, Err on timeout
+    /// Wait until mpv reports it is actually playing (IPC state), the
+    /// process dies, or an IPC error arrives. Process liveness alone used
+    /// to count as "playing" after 2s even when mpv was stuck buffering.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn wait_for_playback(&self, timeout_ms: u64) -> Result<bool, anyhow::Error> {
         use tokio::time::{sleep, Duration, Instant};
@@ -559,26 +790,29 @@ impl Player {
         let start = Instant::now();
         let timeout = Duration::from_millis(timeout_ms);
 
-        // Give MPV a moment to initialize
-        sleep(Duration::from_millis(500)).await;
-
-        // Poll until process is confirmed running and has had time to buffer
         while start.elapsed() < timeout {
+            match self.playback_state() {
+                PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Paused => {
+                    return Ok(true)
+                }
+                PlaybackState::Error(e) => {
+                    self.set_last_error(Some(e.clone()));
+                    return Err(anyhow::anyhow!("Playback failed: {}", e));
+                }
+                PlaybackState::Ended => return Ok(false),
+                _ => {}
+            }
             if !self.is_running() {
-                // Process died, playback failed
+                if let Some(log_error) = self.get_last_error_from_log() {
+                    self.set_last_error(Some(log_error));
+                }
                 return Ok(false);
             }
-
-            // Check if process has been alive for at least 2 seconds
-            // This indicates MPV successfully connected and is playing
-            if start.elapsed() > Duration::from_millis(2000) {
-                return Ok(true);
-            }
-
-            sleep(Duration::from_millis(200)).await;
+            sleep(Duration::from_millis(150)).await;
         }
 
-        // If we reached here and process is still running, consider it a success
+        // Still loading at timeout but process alive: caller may proceed;
+        // the footer keeps showing the live Loading/Buffering state.
         Ok(self.is_running())
     }
 
@@ -753,6 +987,11 @@ impl Player {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn stop(&self) {
+        if let Ok(mut g) = self.ipc_task.lock() {
+            if let Some(t) = g.take() {
+                t.abort();
+            }
+        }
         if let Ok(mut guard) = self.process.lock() {
             if let Some(mut child) = guard.take() {
                 let _ = child.kill();
@@ -761,7 +1000,14 @@ impl Player {
         }
 
         if let Ok(mut ipc_guard) = self.ipc_path.lock() {
-            *ipc_guard = None;
+            if let Some(p) = ipc_guard.take() {
+                #[cfg(not(target_os = "windows"))]
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        self.set_state(PlaybackState::Idle);
+        if let Ok(mut g) = self.media_title.lock() {
+            *g = None;
         }
     }
 

@@ -2496,7 +2496,7 @@ pub async fn handle_key_event(
                                         match client.get_series_info(&id).await {
                                             Ok(info) => {
                                                 let _ = tx
-                                                    .send(AsyncAction::SeriesInfoLoaded(info))
+                                                    .send(AsyncAction::SeriesInfoLoaded(id, info))
                                                     .await;
                                             }
                                             Err(e) => {
@@ -2588,7 +2588,7 @@ pub async fn handle_key_event(
                                         match client.get_series_info(&id).await {
                                             Ok(info) => {
                                                 let _ = tx
-                                                    .send(AsyncAction::SeriesInfoLoaded(info))
+                                                    .send(AsyncAction::SeriesInfoLoaded(id, info))
                                                     .await;
                                             }
                                             Err(e) => {

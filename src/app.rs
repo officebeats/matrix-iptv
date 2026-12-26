@@ -35,8 +35,8 @@ pub enum AsyncAction {
     VodStreamsLoaded(Vec<Stream>, String),
     SeriesCategoriesLoaded(Vec<Category>),
     SeriesStreamsLoaded(Vec<Stream>, String),
-    SeriesInfoLoaded(crate::api::SeriesInfo),
-    VodInfoLoaded(crate::api::VodInfo),
+    SeriesInfoLoaded(String, crate::api::SeriesInfo),
+    VodInfoLoaded(String, crate::api::VodInfo),
     PlayerStarted,
     PlayerFailed(String),
     LoadingMessage(String),
@@ -139,6 +139,9 @@ pub struct App {
     pub input_mode: InputMode,
     pub should_quit: bool,
     pub needs_clear: bool,
+    /// Live mpv state mirrored from Player IPC (loading/playing/buffering/…).
+    pub player_status: Option<crate::player::PlaybackState>,
+    pub player_title: Option<String>,
 
     // Home / Accounts
     pub account_list_state: ListState,
@@ -419,6 +422,8 @@ impl App {
             input_mode: InputMode::Normal,
             should_quit: false,
             needs_clear: false,
+            player_status: None,
+            player_title: None,
             session: SessionState {
                 cached_user_timezone: cached_tz,
                 selected_account_index: 0,
@@ -1080,17 +1085,17 @@ impl App {
         if len == 0 {
             return;
         }
-        let i = match list_state.selected() {
-            Some(i) => {
-                if forward {
-                    (i + 1) % len
-                } else if i == 0 {
-                    len - 1
-                } else {
-                    i - 1
-                }
-            }
-            None => 0,
+        // The index field is the source of truth. Deriving position from
+        // list_state.selected() desyncs whenever a loader/Esc/mouse path
+        // leaves the widget state at None — every keypress then reset the
+        // selection to 0 and arrow navigation appeared dead.
+        let cur = (*current_index).min(len - 1);
+        let i = if forward {
+            (cur + 1) % len
+        } else if cur == 0 {
+            len - 1
+        } else {
+            cur - 1
         };
         *current_index = i;
         list_state.select(Some(i));
@@ -1106,7 +1111,7 @@ impl App {
         if len == 0 {
             return;
         }
-        let current = list_state.selected().unwrap_or(0);
+        let current = (*current_index).min(len - 1);
         let new_idx = if forward {
             (current + amount).min(len - 1)
         } else {
@@ -1924,16 +1929,17 @@ impl App {
                             stream_results.sort_by_cached_key(|s| !s.search_name.contains(&query));
                             self.streams = stream_results.into_iter().take(1000).collect();
                         } else if query.is_empty() && !self.all_streams.is_empty() {
-                            // FAST PATH: Direct cloning/limiting for base view
+                            // Base view: full catalog is navigable. Rendering
+                            // is windowed, so an uncapped Vec<Arc<Stream>>
+                            // costs only pointer clones, not row builds. The
+                            // old take(1000) made items past 1000 unreachable.
                             if !is_merica {
-                                self.streams =
-                                    self.all_streams.iter().take(1000).cloned().collect();
+                                self.streams = self.all_streams.clone();
                             } else {
                                 self.streams = self
                                     .all_streams
                                     .iter()
                                     .filter(|s| s.is_american)
-                                    .take(1000)
                                     .cloned()
                                     .collect();
                             }
@@ -1951,14 +1957,12 @@ impl App {
                     Pane::Streams => {
                         if query.is_empty() {
                             if !is_merica {
-                                self.streams =
-                                    self.all_streams.iter().take(1000).cloned().collect();
+                                self.streams = self.all_streams.clone();
                             } else {
                                 self.streams = self
                                     .all_streams
                                     .iter()
                                     .filter(|s| s.is_american)
-                                    .take(1000)
                                     .cloned()
                                     .collect();
                             }
@@ -2024,11 +2028,19 @@ impl App {
                             None,
                             "",
                         );
-                        self.selected_stream_index = 0;
-                        if !self.streams.is_empty() {
-                            self.stream_list_state.select(Some(0));
-                        } else {
-                            self.stream_list_state.select(None);
+                        // Only a changed query may reset selection. This
+                        // used to run on EVERY update_search() call, so
+                        // background ingestion (on_channels_loaded partials)
+                        // kept snapping the cursor back to row 0 while the
+                        // user was arrowing through the list. VOD/Series
+                        // already guard with query_changed; Live now matches.
+                        if query_changed {
+                            self.selected_stream_index = 0;
+                            if !self.streams.is_empty() {
+                                self.stream_list_state.select(Some(0));
+                            } else {
+                                self.stream_list_state.select(None);
+                            }
                         }
                     }
                     Pane::Episodes => {}
@@ -2068,14 +2080,12 @@ impl App {
                 Pane::Streams => {
                     if query.is_empty() {
                         if !is_merica {
-                            self.vod_streams =
-                                self.all_vod_streams.iter().take(1000).cloned().collect();
+                            self.vod_streams = self.all_vod_streams.clone();
                         } else {
                             self.vod_streams = self
                                 .all_vod_streams
                                 .iter()
                                 .filter(|s| s.is_english)
-                                .take(1000)
                                 .cloned()
                                 .collect();
                         }
@@ -2180,14 +2190,12 @@ impl App {
                     Pane::Streams => {
                         if query.is_empty() {
                             if !is_merica {
-                                self.series_streams =
-                                    self.all_series_streams.iter().take(1000).cloned().collect();
+                                self.series_streams = self.all_series_streams.clone();
                             } else {
                                 self.series_streams = self
                                     .all_series_streams
                                     .iter()
                                     .filter(|s| s.is_english)
-                                    .take(1000)
                                     .cloned()
                                     .collect();
                             }
@@ -3581,5 +3589,57 @@ mod tests {
 
         app.jump_to_category_top();
         assert_eq!(app.selected_series_category_index, 0);
+    }
+
+    /// Regression: arrow keys appeared dead when the widget ListState was
+    /// desynced (selected() == None after Esc/reload paths) because
+    /// navigate_list derived position from the widget instead of the index.
+    #[test]
+    fn test_next_stream_with_desynced_list_state() {
+        let mut app = App::new();
+        for i in 0..10 {
+            app.streams.push(Arc::new(Stream {
+                name: format!("Stream {}", i),
+                search_name: format!("stream {}", i),
+                stream_id: FlexId::from_number(i as i64),
+                ..Default::default()
+            }));
+        }
+        app.selected_stream_index = 3;
+        app.stream_list_state.select(None); // desynced, as after Esc
+
+        app.next_stream();
+        assert_eq!(app.selected_stream_index, 4);
+        app.previous_stream();
+        assert_eq!(app.selected_stream_index, 3);
+
+        // Page jump also starts from the index, not the widget state.
+        app.area_streams = Rect::new(0, 0, 50, 12);
+        app.page_down_stream();
+        assert_eq!(app.selected_stream_index, 9); // clamped to last item
+    }
+
+    /// Regression: update_search() must not reset stream selection when the
+    /// query did not change (background ingestion calls it repeatedly).
+    #[test]
+    fn test_update_search_preserves_selection() {
+        let mut app = App::new();
+        app.current_screen = CurrentScreen::Streams;
+        app.active_pane = Pane::Streams;
+        for i in 0..50 {
+            let s = Arc::new(Stream {
+                name: format!("Channel {}", i),
+                search_name: format!("channel {}", i),
+                stream_id: FlexId::from_number(i as i64),
+                ..Default::default()
+            });
+            app.all_streams.push(s.clone());
+            app.streams.push(s);
+        }
+        app.selected_stream_index = 7;
+        app.stream_list_state.select(Some(7));
+
+        app.update_search();
+        assert_eq!(app.selected_stream_index, 7);
     }
 }

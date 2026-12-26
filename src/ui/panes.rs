@@ -12,9 +12,39 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Paragraph, Row, Table},
+    widgets::{Block, Borders, Cell, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Table},
     Frame,
 };
+
+/// O(1) thin scrollbar for huge lists (counts only, no per-row layout),
+/// plus the caller puts a numeric `n / total` in the pane title — at
+/// 28k+ rows a thumb alone is unreadable. No-op when everything fits.
+pub fn render_list_scrollbar(f: &mut Frame, area: Rect, total: usize, selected: usize) {
+    if total == 0 || (area.height as usize) >= total {
+        return;
+    }
+    let mut state = ScrollbarState::new(total).position(selected.min(total - 1));
+    let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(Some("│"))
+        .thumb_symbol("█")
+        .style(Style::default().fg(TEXT_DIM));
+    f.render_stateful_widget(bar, area, &mut state);
+}
+
+/// Thousands-separated count for position readouts (`28,741`).
+pub fn fmt_count(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
 use std::sync::Arc;
 
 fn format_relative_time(dt: DateTime<Utc>, user_tz: &Tz) -> String {
@@ -151,6 +181,20 @@ fn sports_now_playing_cell(
     Cell::from(Line::from(spans))
 }
 
+/// Char-boundary-safe truncation with ellipsis. Byte-slicing a title at
+/// `len - 3` panics on multi-byte UTF-8 (common in international catalogs).
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    if max_chars <= 3 {
+        return s.chars().take(max_chars).collect();
+    }
+    let mut out: String = s.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
 /// Shared highlight style — OMP treatment: accent cursor + accent text, no bg fill
 pub fn list_highlight_style() -> Style {
     Style::default()
@@ -159,6 +203,10 @@ pub fn list_highlight_style() -> Style {
 }
 
 pub fn render_categories_pane(f: &mut Frame, app: &mut App, area: Rect, border_color: Color) {
+    // Record the real pane area: page_size_for_pane() derives PgUp/PgDn and
+    // half-page jumps from it. It was only ever set in tests, so page keys
+    // moved exactly 1 row in production.
+    app.area_categories = area;
     if app.category_grid_view {
         render_categories_grid(f, app, area, border_color);
     } else {
@@ -407,16 +455,18 @@ fn render_categories_list(f: &mut Frame, app: &mut App, area: Rect, border_color
 }
 
 pub fn render_streams_pane(f: &mut Frame, app: &mut App, area: Rect, border_color: Color) {
+    app.area_streams = area;
     let visible_height = area.height.saturating_sub(2) as usize;
     let (start, end) = visible_window(app.selected_stream_index, app.streams.len(), visible_height);
     let selected = app.selected_stream_index;
 
     let user_tz_str = app.config.get_user_timezone();
     let user_tz: Tz = user_tz_str.parse().unwrap_or(chrono_tz::UTC);
+    let now_utc = Utc::now();
     let tz_display = format!(
         "{} ({})",
         user_tz_str,
-        Utc::now().with_timezone(&user_tz).format("%Z")
+        now_utc.with_timezone(&user_tz).format("%Z")
     );
 
     let items: Vec<Row> = app
@@ -429,12 +479,19 @@ pub fn render_streams_pane(f: &mut Frame, app: &mut App, area: Rect, border_colo
             let _s_id = crate::api::get_id_str(&s.stream_id);
             let display_name = &s.name;
 
-            // Use cached parsed metadata (pre-computed). Fallback computes on the fly.
-            let parsed = if let Some(ref cached) = s.cached_parsed {
-                cached.as_ref().clone()
+            // Borrow cached parse (was: deep-clone of ~8 Strings per row per
+            // frame). Fallback parses once into a local.
+            let parsed_owned;
+            let parsed = if let Some(cached) = &s.cached_parsed {
+                cached.as_ref()
             } else {
-                crate::parser::parse_stream(display_name, app.session.provider_timezone.as_deref())
+                parsed_owned = crate::parser::parse_stream(
+                    display_name,
+                    app.session.provider_timezone.as_deref(),
+                );
+                &parsed_owned
             };
+            let parsed = parsed;
 
             if parsed.is_separator {
                 let label = if parsed.display_name.is_empty() {
@@ -478,8 +535,8 @@ pub fn render_streams_pane(f: &mut Frame, app: &mut App, area: Rect, border_colo
             // 1. Channel number column
             let ch_num_str = format!("{}", idx + 1);
 
-            // 2. Live Status / Icon
-            let now = Utc::now();
+            // 2. Live Status / Icon (now hoisted out of the row loop)
+            let now = now_utc;
             let is_ended = parsed.stop_time.map(|t| now > t).unwrap_or(false);
             let is_live = parsed.start_time.map(|st| now >= st).unwrap_or(false) && !is_ended;
             let is_blink_on = (app.session.loading_tick / 4).is_multiple_of(2);
@@ -536,17 +593,15 @@ pub fn render_streams_pane(f: &mut Frame, app: &mut App, area: Rect, border_colo
                     ["NBA", "NFL", "MLB", "NHL", "UFC", "SPORTS", "PPV"].contains(&cc.as_str())
                 })
                 .unwrap_or(false);
-            let is_sports_cat = app
-                .categories
-                .get(app.selected_category_index)
-                .map(|c| c.is_sports)
-                .unwrap_or(false);
-
-            let score_data_for_color = if !app.live_scores.is_empty() && (is_sports_cat || parsed.sports_event.is_some() || is_league) {
+            // Score lookup is expensive (regex parse + lowercase allocs +
+            // linear scan): compute ONCE per row and reuse below. The old
+            // code ran it twice per row per frame unconditionally.
+            let score_data = if !app.live_scores.is_empty() {
                 app.get_score_for_stream(&parsed.display_name)
             } else {
                 None
             };
+            let score_data_for_color = score_data;
             let name_color = if is_league {
                 parsed
                     .country
@@ -622,26 +677,14 @@ pub fn render_streams_pane(f: &mut Frame, app: &mut App, area: Rect, border_colo
                 if let Some(y) = &parsed.year {
                     if !y.is_empty() {
                         let y_str = format!(" [{}]", y);
-                        let total_len = display_name.len() + y_str.len();
-
-                        if total_len > max_width {
-                            let name_avail = max_width.saturating_sub(y_str.len());
-                            if name_avail > 3 {
-                                display_name =
-                                    format!("{}...", &display_name[..name_avail.saturating_sub(3)]);
-                            } else {
-                                display_name = display_name.chars().take(name_avail).collect();
-                            }
+                        if display_name.chars().count() + y_str.chars().count() > max_width {
+                            let name_avail = max_width.saturating_sub(y_str.chars().count());
+                            display_name = truncate_chars(&display_name, name_avail);
                         }
                         year_suffix = y_str;
                     }
-                } else if display_name.len() > max_width {
-                    if max_width > 3 {
-                        display_name =
-                            format!("{}...", &display_name[..max_width.saturating_sub(3)]);
-                    } else {
-                        display_name = display_name.chars().take(max_width).collect();
-                    }
+                } else if display_name.chars().count() > max_width {
+                    display_name = truncate_chars(&display_name, max_width);
                 }
 
                 let (mut styled_name, _) = stylize_channel_name(
@@ -667,8 +710,7 @@ pub fn render_streams_pane(f: &mut Frame, app: &mut App, area: Rect, border_colo
                 // EPG "Now Playing" — rendered in its own column below
             }
 
-            // 7. Score/Clock Logic
-            let score_data = app.get_score_for_stream(&parsed.display_name);
+            // 7. Score/Clock Logic (reuses the single lookup from step 3)
 
             let (_final_is_live, final_is_ended, status_text, score_text) =
                 if let Some(score) = score_data {
@@ -804,7 +846,12 @@ pub fn render_streams_pane(f: &mut Frame, app: &mut App, area: Rect, border_colo
         })
         .collect();
 
-    let title = format!("streams · {}", tz_display);
+    let title = format!(
+        "streams · {} / {} · {}",
+        fmt_count(selected + 1),
+        fmt_count(app.streams.len()),
+        tz_display
+    );
     let is_active = app.active_pane == crate::app::Pane::Streams;
     let inner_area =
         crate::ui::common::render_matrix_box_active(f, area, &title, border_color, is_active);
@@ -864,6 +911,7 @@ pub fn render_streams_pane(f: &mut Frame, app: &mut App, area: Rect, border_colo
     table_state.select(Some(selected - start));
 
     f.render_stateful_widget(table, inner_area, &mut table_state);
+    render_list_scrollbar(f, inner_area, app.streams.len(), selected);
 }
 
 pub fn render_global_search_pane(f: &mut Frame, app: &mut App, area: Rect) {
@@ -888,11 +936,17 @@ pub fn render_global_search_pane(f: &mut Frame, app: &mut App, area: Rect) {
             let s_id = crate::api::get_id_str(&s.stream_id);
             let display_name = &s.name;
 
-            let parsed = if let Some(ref cached) = s.cached_parsed {
-                cached.as_ref().clone()
+            let parsed_owned;
+            let parsed = if let Some(cached) = &s.cached_parsed {
+                cached.as_ref()
             } else {
-                crate::parser::parse_stream(display_name, app.session.provider_timezone.as_deref())
+                parsed_owned = crate::parser::parse_stream(
+                    display_name,
+                    app.session.provider_timezone.as_deref(),
+                );
+                &parsed_owned
             };
+            let parsed = parsed;
 
             if parsed.is_separator {
                 return Row::new(vec![
@@ -1069,6 +1123,7 @@ pub fn render_global_search_pane(f: &mut Frame, app: &mut App, area: Rect) {
     table_state.select(Some(selected - start));
 
     f.render_stateful_widget(table, inner_area, &mut table_state);
+    render_list_scrollbar(f, inner_area, app.global_search_results.len(), selected);
 }
 
 fn latency_to_bars(latency: Option<u64>) -> ratatui::text::Span<'static> {
