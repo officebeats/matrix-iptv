@@ -35,6 +35,52 @@ impl StreamFormat {
     }
 }
 
+/// Extract the most useful line from the mpv log, with a human diagnosis
+/// for the common display/GPU startup failure (mpv exits before the stream
+/// is even fetched, which used to surface as "Player exited unexpectedly").
+#[cfg(not(target_arch = "wasm32"))]
+pub fn mpv_log_error() -> Option<String> {
+    let tmp_log = std::env::temp_dir().join("matrix-iptv-mpv.log");
+    let logs = [
+        tmp_log.to_string_lossy().to_string(),
+        "mpv_playback.log".to_string(),
+        "vlc_playback.log".to_string(),
+    ];
+    for log_file in &logs {
+        if let Ok(content) = std::fs::read_to_string(log_file) {
+            // Scan the whole file (fatal startup errors sit at the top,
+            // far above the last-15-lines window this used to check).
+            for line in content.lines().rev() {
+                let lower = line.to_lowercase();
+                if lower.contains("initializing the vo window")
+                    || lower.contains("suitable gpu context")
+                    || lower.contains("could not open display")
+                    || lower.contains("wayland")
+                        && (lower.contains("error") || lower.contains("failed"))
+                {
+                    return Some(
+                        "mpv could not open a video window (no display/GPU context). \
+                         Start the app from your normal desktop terminal — not via \
+                         su/ssh sessions that lack WAYLAND_DISPLAY/DISPLAY."
+                            .to_string(),
+                    );
+                }
+                if lower.contains("404") && lower.contains("http") {
+                    return Some("Stream not found (HTTP 404) — provider rejected this channel/format.".into());
+                }
+                if lower.contains("403") && lower.contains("http") {
+                    return Some("Provider refused the stream (HTTP 403) — account limit or blocked client.".into());
+                }
+                if lower.contains("error") || lower.contains("failed") || lower.contains("fatal") {
+                    let cleaned = line.split("]: ").last().unwrap_or(line);
+                    return Some(cleaned.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Real-time playback state, driven by mpv IPC events (not process liveness).
 #[derive(Clone, Debug, PartialEq, Default)]
 pub enum PlaybackState {
@@ -81,6 +127,12 @@ pub struct Player {
     media_title: Arc<Mutex<Option<String>>>,
     #[cfg(not(target_arch = "wasm32"))]
     ipc_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    /// Bumped on every play/stop; a stale supervisor from a previous
+    /// play() can never touch the current playback.
+    #[cfg(not(target_arch = "wasm32"))]
+    generation: Arc<Mutex<u64>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    supervisor: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -158,6 +210,8 @@ impl Player {
                 state: Arc::new(Mutex::new(PlaybackState::Idle)),
                 media_title: Arc::new(Mutex::new(None)),
                 ipc_task: Arc::new(Mutex::new(None)),
+                generation: Arc::new(Mutex::new(0)),
+                supervisor: Arc::new(Mutex::new(None)),
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -325,9 +379,15 @@ impl Player {
                     _ => {}
                 }
             }
-            // Socket closed: mpv exited on its own.
+            // Socket closed: mpv exited on its own. If it died while still
+            // launching/loading, surface the log reason instead of a
+            // generic Ended (e.g. no-display VO failures).
             if let Ok(mut g) = state.lock() {
-                if g.is_active() {
+                if matches!(*g, PlaybackState::Launching | PlaybackState::Loading) {
+                    *g = PlaybackState::Error(
+                        mpv_log_error().unwrap_or_else(|| "mpv exited during startup".into()),
+                    );
+                } else if g.is_active() {
                     *g = PlaybackState::Ended;
                 }
             }
@@ -339,10 +399,114 @@ impl Player {
         }
     }
 
+    /// Windows: same mpv JSON-IPC protocol over a named pipe.
     #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
-    fn start_ipc_monitor(&self, _path: PathBuf) {
-        // Named-pipe IPC not wired on Windows; state falls back to
-        // process-liveness in wait_for_playback.
+    fn start_ipc_monitor(&self, path: PathBuf) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::windows::named_pipe::ClientOptions;
+
+        let state = self.state.clone();
+        let title = self.media_title.clone();
+        let pipe = path.to_string_lossy().to_string();
+        let handle = tokio::spawn(async move {
+            let mut stream = None;
+            for _ in 0..50 {
+                if let Ok(s) = ClientOptions::new().open(&pipe) {
+                    stream = Some(s);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let Some(stream) = stream else {
+                if let Ok(mut g) = state.lock() {
+                    if matches!(*g, PlaybackState::Launching | PlaybackState::Loading) {
+                        *g = PlaybackState::Error("mpv IPC unavailable".into());
+                    }
+                }
+                return;
+            };
+            let (read_half, mut write_half) = tokio::io::split(stream);
+            for (id, prop) in [
+                (1, "pause"),
+                (2, "paused-for-cache"),
+                (3, "core-idle"),
+                (4, "eof-reached"),
+                (5, "media-title"),
+            ] {
+                let cmd = format!(
+                    "{{\"command\":[\"observe_property\",{},\"{}\"]}}\n",
+                    id, prop
+                );
+                if write_half.write_all(cmd.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+            let mut lines = BufReader::new(read_half).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                let set = |s: PlaybackState| {
+                    if let Ok(mut g) = state.lock() {
+                        *g = s;
+                    }
+                };
+                match v.get("event").and_then(|e| e.as_str()) {
+                    Some("file-loaded") => set(PlaybackState::Loading),
+                    Some("playback-restart") => set(PlaybackState::Playing),
+                    Some("end-file") => match v.get("reason").and_then(|r| r.as_str()) {
+                        Some("error") => set(PlaybackState::Error(
+                            v.get("file_error")
+                                .and_then(|e| e.as_str())
+                                .unwrap_or("playback error")
+                                .to_string(),
+                        )),
+                        Some("quit") => set(PlaybackState::Idle),
+                        _ => set(PlaybackState::Ended),
+                    },
+                    Some("property-change") => {
+                        let name = v.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                        let data = &v["data"];
+                        match name {
+                            "pause" if data.as_bool() == Some(true) => set(PlaybackState::Paused),
+                            "pause" if data.as_bool() == Some(false) => set(PlaybackState::Playing),
+                            "paused-for-cache" if data.as_bool() == Some(true) => {
+                                set(PlaybackState::Buffering)
+                            }
+                            "paused-for-cache" if data.as_bool() == Some(false) => {
+                                set(PlaybackState::Playing)
+                            }
+                            "eof-reached" if data.as_bool() == Some(true) => {
+                                set(PlaybackState::Ended)
+                            }
+                            "media-title" => {
+                                if let Some(t) = data.as_str() {
+                                    if let Ok(mut g) = title.lock() {
+                                        *g = Some(t.to_string());
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Ok(mut g) = state.lock() {
+                if matches!(*g, PlaybackState::Launching | PlaybackState::Loading) {
+                    *g = PlaybackState::Error(
+                        mpv_log_error().unwrap_or_else(|| "mpv exited during startup".into()),
+                    );
+                } else if g.is_active() {
+                    *g = PlaybackState::Ended;
+                }
+            }
+        });
+        if let Ok(mut g) = self.ipc_task.lock() {
+            if let Some(old) = g.replace(handle) {
+                old.abort();
+            }
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -375,12 +539,11 @@ impl Player {
 
         match engine {
             PlayerEngine::Mpv => {
-                match self
-                    .play_mpv_with_retry(url, use_default_mpv, smooth_motion, 0)
-                    .await
-                {
+                match self.start_supervised(url, use_default_mpv, smooth_motion) {
                     Ok(_) => Ok(()),
                     Err(e) => {
+                        // mpv missing/broken at spawn: fall back to VLC
+                        // when available instead of failing outright.
                         if crate::setup::get_vlc_path().is_some() {
                             self.play_vlc(url, smooth_motion)
                         } else {
@@ -393,45 +556,201 @@ impl Player {
         }
     }
 
-    /// Try playing with different stream formats as fallback
     #[cfg(not(target_arch = "wasm32"))]
-    async fn play_mpv_with_retry(
+    fn generation(&self) -> u64 {
+        self.generation.lock().map(|g| *g).unwrap_or(0)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bump_generation(&self) -> u64 {
+        if let Ok(mut g) = self.generation.lock() {
+            *g += 1;
+            *g
+        } else {
+            0
+        }
+    }
+
+    /// Per-OS video-output fallback ladder, tried in order when mpv dies
+    /// with a VO/GPU-context failure at startup.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn vo_ladder() -> Vec<Vec<&'static str>> {
+        #[cfg(target_os = "linux")]
+        {
+            vec![
+                vec!["--vo=gpu-next"],
+                vec!["--vo=gpu", "--gpu-api=opengl"],
+                vec!["--vo=x11"],
+                vec!["--vo=wayland"],
+            ]
+        }
+        #[cfg(target_os = "macos")]
+        {
+            vec![vec!["--vo=gpu-next"], vec!["--vo=gpu"]]
+        }
+        #[cfg(target_os = "windows")]
+        {
+            vec![vec!["--vo=gpu-next"], vec!["--vo=direct3d"]]
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            vec![vec!["--vo=gpu-next"]]
+        }
+    }
+
+    /// Spawn attempt #0 and hand over to the supervisor task, which
+    /// classifies any startup failure and retries with the next remedy
+    /// (VO ladder, alternate stream extension) without user input.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_supervised(
         &self,
         url: &str,
         use_default_mpv: bool,
         smooth_motion: bool,
-        attempt: u32,
     ) -> Result<(), anyhow::Error> {
-        let result = self.play_mpv(url, use_default_mpv, smooth_motion);
+        let gen = self.bump_generation();
+        self.spawn_mpv_attempt(url, use_default_mpv, smooth_motion, &[])?;
 
-        if result.is_err() && attempt < 3 {
-            if let Some(base_url) = self.extract_stream_base_url(url) {
-                let formats: Vec<&str> = if url.contains(".m3u8") {
-                    vec!["ts", "mp4"]
-                } else {
-                    vec!["m3u8", "ts", "mp4"]
-                };
-
-                if let Some(format) = formats.get(attempt as usize) {
-                    let new_url = format!("{}.{}", base_url, format);
-                    return Box::pin(self.play_mpv_with_retry(
-                        &new_url,
-                        use_default_mpv,
-                        smooth_motion,
-                        attempt + 1,
-                    ))
-                    .await;
-                }
+        let player = self.clone();
+        let url_owned = url.to_string();
+        let handle = tokio::spawn(async move {
+            player.supervise(gen, url_owned, use_default_mpv, smooth_motion).await;
+        });
+        if let Ok(mut g) = self.supervisor.lock() {
+            if let Some(old) = g.replace(handle) {
+                old.abort();
             }
         }
+        Ok(())
+    }
 
-        result
+    /// True when the mpv log shows a video-output/display startup failure.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn failure_is_vo(fail: &str) -> bool {
+        let l = fail.to_lowercase();
+        if l.contains("video window") || l.contains("gpu context") || l.contains("no display") {
+            return true;
+        }
+        // The IPC file_error can be terse; check the log markers too.
+        if let Ok(content) = std::fs::read_to_string(
+            std::env::temp_dir().join("matrix-iptv-mpv.log"),
+        ) {
+            let c = content.to_lowercase();
+            return c.contains("initializing the vo window")
+                || c.contains("suitable gpu context");
+        }
+        false
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn supervise(&self, gen: u64, url: String, use_default_mpv: bool, smooth_motion: bool) {
+        use tokio::time::{sleep, Duration, Instant};
+        let ladder = Self::vo_ladder();
+        let mut vo_idx = 0usize;
+        let mut current_url = url;
+        let mut tried_alt_format = false;
+        let mut current_vo: Vec<String> = Vec::new();
+
+        loop {
+            // Startup window: reach a stable state or fail within 12s.
+            let deadline = Instant::now() + Duration::from_secs(12);
+            let mut failure: Option<String> = None;
+            while Instant::now() < deadline {
+                if self.generation() != gen {
+                    return; // superseded by a newer play()/stop()
+                }
+                match self.playback_state() {
+                    PlaybackState::Playing
+                    | PlaybackState::Buffering
+                    | PlaybackState::Paused => return, // success; IPC keeps state live
+                    PlaybackState::Error(e) => {
+                        failure = Some(e);
+                        break;
+                    }
+                    PlaybackState::Ended => {
+                        failure = Some(
+                            mpv_log_error()
+                                .unwrap_or_else(|| "mpv ended during startup".into()),
+                        );
+                        break;
+                    }
+                    _ => {}
+                }
+                if !self.is_running() {
+                    failure = Some(
+                        mpv_log_error()
+                            .unwrap_or_else(|| "mpv exited during startup".into()),
+                    );
+                    break;
+                }
+                sleep(Duration::from_millis(250)).await;
+            }
+            let Some(fail) = failure else {
+                return; // still loading after 12s: leave it to mpv/IPC
+            };
+            if self.generation() != gen {
+                return;
+            }
+
+            // Remedy 1: video-output ladder on VO/GPU/display failures.
+            if Self::failure_is_vo(&fail) && vo_idx < ladder.len() {
+                current_vo = ladder[vo_idx].iter().map(|s| s.to_string()).collect();
+                vo_idx += 1;
+                self.kill_current();
+                self.set_state(PlaybackState::Loading);
+                match self.spawn_mpv_attempt(&current_url, use_default_mpv, smooth_motion, &current_vo) {
+                    Ok(()) => continue,
+                    Err(e) => {
+                        self.set_state(PlaybackState::Error(e.to_string()));
+                        return;
+                    }
+                }
+            }
+
+            // Remedy 2: alternate container extension on HTTP 404
+            // (some providers 404 .m3u8 but serve .ts, or vice versa).
+            let lower = fail.to_lowercase();
+            if (lower.contains("404") || lower.contains("not found")) && !tried_alt_format {
+                if let Some(alt) = self.alt_format_url(&current_url) {
+                    tried_alt_format = true;
+                    current_url = alt;
+                    self.kill_current();
+                    self.set_state(PlaybackState::Loading);
+                    match self.spawn_mpv_attempt(&current_url, use_default_mpv, smooth_motion, &current_vo) {
+                        Ok(()) => continue,
+                        Err(e) => {
+                            self.set_state(PlaybackState::Error(e.to_string()));
+                            return;
+                        }
+                    }
+                }
+            }
+
+            // No remedy left: keep the classified diagnosis visible.
+            self.set_state(PlaybackState::Error(fail));
+            return;
+        }
+    }
+
+    /// Alternate-extension variant of a stream URL (.m3u8 <-> .ts).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn alt_format_url(&self, url: &str) -> Option<String> {
+        let base = self.extract_stream_base_url(url)?;
+        if url.contains(".m3u8") {
+            Some(format!("{}.ts", base))
+        } else if url.contains(".ts") {
+            Some(format!("{}.m3u8", base))
+        } else {
+            None
+        }
     }
 
     /// Extract base URL without extension for format fallback
     #[cfg(not(target_arch = "wasm32"))]
     fn extract_stream_base_url(&self, url: &str) -> Option<String> {
-        let base = url.rsplit('.').next_back()?;
+        // NOTE: rsplit().next_back() yields the LEFTMOST segment ("http:"),
+        // so this used to never match and format fallback never fired.
+        let base = url.rsplit('.').next()?;
         let formats = ["ts", "m3u8", "mp4", "json"];
         if formats.contains(&base) {
             let pos = url.len() - base.len() - 1;
@@ -534,12 +853,16 @@ impl Player {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn play_mpv(
+    fn spawn_mpv_attempt(
         &self,
         url: &str,
         use_default_mpv: bool,
         smooth_motion: bool,
+        extra_args: &[String],
     ) -> Result<(), anyhow::Error> {
+        // Old mpv (< verified minimum): drop interpolation/display-resample
+        // flags it may not know instead of risking a startup exit.
+        let smooth_motion = smooth_motion && Self::mpv_meets_minimum();
         // Find mpv executable, checking PATH and common installation locations
         let mpv_path = crate::setup::get_mpv_path().ok_or_else(|| {
             let hint = if cfg!(target_os = "macos") {
@@ -640,6 +963,34 @@ impl Player {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
+        // Linux display auto-discovery: sessions started via su/ssh often
+        // lose WAYLAND_DISPLAY even though the user's compositor socket
+        // exists. Point the child at the real socket when we can find it.
+        #[cfg(target_os = "linux")]
+        {
+            if std::env::var_os("WAYLAND_DISPLAY").is_none()
+                && std::env::var_os("DISPLAY").is_none()
+            {
+                let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| {
+                    let uid = std::fs::read_to_string("/proc/self/loginuid")
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_else(|_| "1000".into());
+                    format!("/run/user/{}", uid)
+                });
+                if let Ok(entries) = std::fs::read_dir(&runtime) {
+                    for e in entries.flatten() {
+                        let name = e.file_name().to_string_lossy().to_string();
+                        if name.starts_with("wayland-") && !name.ends_with(".lock") {
+                            cmd.env("XDG_RUNTIME_DIR", &runtime);
+                            cmd.env("WAYLAND_DISPLAY", &name);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        cmd.args(extra_args);
+
         let child = cmd.spawn();
 
         match child {
@@ -738,27 +1089,7 @@ impl Player {
 
     /// Read the last few lines of the player logs to find errors
     pub fn get_last_error_from_log(&self) -> Option<String> {
-        let tmp_log = std::env::temp_dir().join("matrix-iptv-mpv.log");
-        let logs = [tmp_log.to_string_lossy().to_string(), "mpv_playback.log".to_string(), "vlc_playback.log".to_string()];
-        let logs: Vec<&str> = logs.iter().map(|s| s.as_str()).collect();
-
-        for log_file in logs {
-            if let Ok(content) = std::fs::read_to_string(log_file) {
-                let lines: Vec<&str> = content.lines().rev().take(15).collect();
-                for line in lines {
-                    let lower = line.to_lowercase();
-                    if lower.contains("error")
-                        || lower.contains("failed")
-                        || lower.contains("fatal")
-                    {
-                        // Clean up common VLC/MPV prefixes for cleaner UI display
-                        let cleaned = line.split("]: ").last().unwrap_or(line);
-                        return Some(cleaned.to_string());
-                    }
-                }
-            }
-        }
-        None
+        mpv_log_error()
     }
 
     /// Check if MPV is still running (process alive)
@@ -985,8 +1316,10 @@ impl Player {
         Ok(())
     }
 
+    /// Kill the current mpv + IPC monitor without touching the
+    /// generation/supervisor (used by supervisor retries).
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn stop(&self) {
+    fn kill_current(&self) {
         if let Ok(mut g) = self.ipc_task.lock() {
             if let Some(t) = g.take() {
                 t.abort();
@@ -998,13 +1331,23 @@ impl Player {
                 let _ = child.wait();
             }
         }
-
         if let Ok(mut ipc_guard) = self.ipc_path.lock() {
             if let Some(p) = ipc_guard.take() {
                 #[cfg(not(target_os = "windows"))]
                 let _ = std::fs::remove_file(p);
             }
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stop(&self) {
+        self.bump_generation();
+        if let Ok(mut g) = self.supervisor.lock() {
+            if let Some(t) = g.take() {
+                t.abort();
+            }
+        }
+        self.kill_current();
         self.set_state(PlaybackState::Idle);
         if let Ok(mut g) = self.media_title.lock() {
             *g = None;
@@ -1078,5 +1421,39 @@ impl Drop for Player {
     fn drop(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         self.stop();
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vo_failure_log_yields_display_diagnosis() {
+        let p = std::env::temp_dir().join("matrix-iptv-mpv.log");
+        std::fs::write(
+            &p,
+            "[0.012][e][vo/gpu] Failed initializing any suitable GPU context!\n\
+             [0.015][f][cplayer] Error opening/initializing the VO window.\n",
+        )
+        .unwrap();
+        let err = mpv_log_error().expect("log error should be extracted");
+        assert!(err.contains("video window"), "got: {}", err);
+        assert!(Player::failure_is_vo(&err));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn alt_format_swaps_m3u8_and_ts() {
+        let player = Player::new();
+        assert_eq!(
+            player.alt_format_url("http://h/live/u/p/123.m3u8"),
+            Some("http://h/live/u/p/123.ts".to_string())
+        );
+        assert_eq!(
+            player.alt_format_url("http://h/live/u/p/123.ts"),
+            Some("http://h/live/u/p/123.m3u8".to_string())
+        );
+        assert_eq!(player.alt_format_url("http://h/live/u/p/123"), None);
     }
 }

@@ -1,5 +1,22 @@
 # IPTV App Changes Summary
 
+## Date: 2026-12-26 (v4.3.18)
+
+### Changes Implemented
+
+#### 1. Self-Healing MPV Playback Supervisor
+- Playback is now supervised at runtime: startup failures are classified (video-output/display, HTTP 404/403, process exit) and retried automatically — per-OS video-output ladder (Linux: gpu-next → gpu/opengl → x11 → wayland; macOS: gpu-next; Windows: gpu-next → direct3d), one alternate container extension (.m3u8 ↔ .ts), then a classified diagnosis instead of "Player exited unexpectedly".
+- Linux display auto-discovery: when WAYLAND_DISPLAY/DISPLAY are missing (su/ssh sessions), the compositor socket under XDG_RUNTIME_DIR is found and passed to mpv.
+- Windows gets the same JSON-IPC real-time player state via named pipe (was process-liveness only).
+- Fixed extension extraction (`rsplit().next_back()` returned the leftmost segment), which had silently disabled format fallback since it was written.
+- Old mpv versions (< 0.37) now degrade gracefully (interpolation/display-resample flags dropped) instead of risking unknown-option exits; missing mpv falls back to VLC when present.
+- Supervisor is generation-guarded: retries from a previous play/stop can never touch current playback.
+
+#### 2. Ambient Animation
+- Event-driven rendering now includes a 10fps ambient tick so the wall-clock matrix border, LIVE blink, and clocks animate without mouse/keyboard input (input still wakes instantly; loading/rain keep ~30fps).
+
+---
+
 ## Date: 2026-12-26 (v4.3.17)
 
 ### Changes Implemented

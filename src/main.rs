@@ -659,9 +659,11 @@ async fn run_app<B: ratatui::backend::Backend>(
             }
         }
 
-        // 2. Block on input with a wake timeout sized to pending work:
-        // animation/loading ticks fast, debounce timers mid, a static
-        // screen parks for 250ms and redraws nothing on wake.
+        // 2. Block on input with a wake timeout sized to pending work.
+        // Loading/rain animate at ~30fps; everything else gets a 10fps
+        // AMBIENT tick: the matrix edge border is wall-clock animated and
+        // the LIVE blink runs off loading_tick, so a fully parked loop
+        // froze both until the mouse moved. Input still wakes instantly.
         let animating = app.session.state_loading || app.show_matrix_rain;
         let debounce_pending = app.focus_timestamp.is_some()
             || app.is_navigating_categories
@@ -672,7 +674,7 @@ async fn run_app<B: ratatui::backend::Backend>(
         } else if debounce_pending || player_active {
             Duration::from_millis(100)
         } else {
-            Duration::from_millis(250)
+            Duration::from_millis(100) // ambient animation cadence
         };
         if event::poll(wake)? {
             dirty = true;
@@ -696,10 +698,11 @@ async fn run_app<B: ratatui::backend::Backend>(
                     _ => {}
                 }
             }
-        } else if animating {
-            // Animation/loading tick: advance blink/spinner and redraw.
+        } else {
+            // Ambient/loading tick: advance blink + wall-clock border
+            // animation and redraw. Loading ticks faster (wake=33ms).
+            app.session.loading_tick = app.session.loading_tick.wrapping_add(1);
             dirty = true;
         }
-        // Idle wake with nothing pending: loop without drawing.
     }
 }
