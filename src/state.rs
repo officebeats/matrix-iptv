@@ -470,9 +470,6 @@ pub struct SearchState {
     pub results: Vec<Arc<Stream>>,
     /// Search results list state
     pub list_state: ListState,
-    /// Progressive narrowing stack for incremental search optimization
-    /// Stores results from previous query lengths to avoid full-list scans
-    pub narrow_stack: Vec<(usize, Vec<Arc<Stream>>)>,
     /// Search history
     pub history: std::collections::VecDeque<String>,
     /// Auto-complete suggestions
@@ -481,10 +478,6 @@ pub struct SearchState {
     pub last_search_time: Option<std::time::Instant>,
     /// Debounce timer for active typing
     pub debounce_timer: Option<std::time::Instant>,
-    /// Last screen where search was performed
-    pub last_screen: Option<crate::app::CurrentScreen>,
-    /// Last pane where search was performed
-    pub last_pane: Option<crate::app::Pane>,
 }
 
 impl SearchState {

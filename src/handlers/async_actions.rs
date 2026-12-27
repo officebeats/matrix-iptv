@@ -572,6 +572,13 @@ pub async fn handle_async_action(
 
             let wrapped: Vec<Arc<Stream>> = streams.into_iter().map(Arc::new).collect();
             if cat_id == "ALL" {
+                app.global_series_streams_by_cat.clear();
+                for stream in &wrapped {
+                    if let Some(category) = &stream.category_id {
+                        app.global_series_streams_by_cat.entry(category.clone()).or_default()
+                            .push(Arc::clone(stream));
+                    }
+                }
                 app.global_all_series_streams = wrapped.clone();
             } else {
                 app.global_series_streams_by_cat

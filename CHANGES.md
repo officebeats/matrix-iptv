@@ -1,5 +1,12 @@
 # IPTV App Changes Summary
 
+## Unreleased (search)
+
+- Typeahead jump: typing letters moves the selection to the best match (exact > prefix > substring > multi-word) instead of filtering. Reserved navigation keys never start it; a keystroke that matches nothing is dropped; the buffer clears after ~1s idle or Esc. The header shows the live buffer with its scope.
+- `/` is now a debounced scoped filter (120ms): Categories filters categories while previewing matching streams from the whole library; F3 searches loaded titles globally. Empty states tell you which scope you're in and where to look next.
+- Search no longer resets your cursor on every background load — selection resets only when the query itself changes. Query result lists stay capped at 1000 with the pane title showing position; base lists remain fully navigable.
+- Series "ALL" loads the full series catalog and rebuilds per-category indices; All-Series HTTP errors surface instead of parsing as empty.
+
 ## Unreleased (mpv reliability)
 
 - Playback recovers when the app is started without display variables (su/ssh/root shells): the desktop compositor socket is found across all login sessions with an X11 fallback, and video outputs are retried per OS before any error is shown.

@@ -7,6 +7,7 @@ use std::sync::Arc;
 fn test_stream_caching_logic() {
     // Setup App
     let mut app = App::new();
+    app.config.playlist_mode = matrix_iptv_lib::config::PlaylistMode::Default;
     // Ensure we are in a state where update_search processes streams
     app.current_screen = CurrentScreen::Categories;
     app.active_pane = Pane::Streams;

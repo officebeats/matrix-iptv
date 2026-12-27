@@ -238,7 +238,9 @@ pub async fn update(app: &mut App, player_busy: impl FnOnce() -> bool) -> bool {
         changed = true;
     }
 
-    let selected = selection(app).map(|(kind, stream)| (kind, std::sync::Arc::clone(stream)));
+    let selected = (!app.is_search_interacting())
+        .then(|| selection(app)).flatten()
+        .map(|(kind, stream)| (kind, std::sync::Arc::clone(stream)));
     let id_for = |kind| selected.as_ref().filter(|(k, _)| *k == kind)
         .map(|(_, stream)| &stream.stream_id).filter(|id| !id.is_null());
     let live = id_for(Kind::Live);

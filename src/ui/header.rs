@@ -28,13 +28,22 @@ pub fn render_header(f: &mut Frame, app: &App, area: Rect) {
     let border_style = Style::default().fg(MATRIX_GREEN);
 
     // 1. Search Mode (Prominent Input Box)
-    if app.search_mode {
+    if app.search_mode || !app.typeahead.is_empty() {
+        let scope = if !app.search_mode {
+            " Jump to matching row "
+        } else {
+            match (&app.current_screen, app.active_pane) {
+                (CurrentScreen::GlobalSearch, _) => " Search loaded titles ",
+                (_, crate::app::Pane::Categories) => " Filter categories · F3 searches loaded titles ",
+                _ => " Filter this list · F3 searches loaded titles ",
+            }
+        };
         let search_block = Block::default()
             .borders(Borders::ALL)
             .border_set(border::ROUNDED)
             .border_style(border_style)
             .title(Span::styled(
-                " Search Query ",
+                scope,
                 Style::default()
                     .fg(MATRIX_GREEN)
                     .add_modifier(Modifier::BOLD),
@@ -43,7 +52,8 @@ pub fn render_header(f: &mut Frame, app: &App, area: Rect) {
         let inner = search_block.inner(area);
         f.render_widget(search_block, area);
 
-        let search_text = format!(" >_ {}", app.search_state.query);
+        let text = if app.search_mode { &app.search_state.query } else { &app.typeahead };
+        let search_text = format!(" >_ {text}");
         let p = Paragraph::new(search_text).style(
             Style::default()
                 .fg(TEXT_PRIMARY)

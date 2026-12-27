@@ -113,7 +113,12 @@ fn render_series_streams_pane(f: &mut Frame, app: &mut App, area: Rect) {
         crate::ui::common::render_matrix_box_active(f, area, &title, border_color, is_active);
 
     if app.series_streams.is_empty() {
-        let empty_msg = Paragraph::new("No series found")
+        let message = if app.search_state.query.is_empty() {
+            "No series in this list"
+        } else {
+            "No matches in this list. Try All Series, or F3 for loaded titles."
+        };
+        let empty_msg = Paragraph::new(message).wrap(ratatui::widgets::Wrap { trim: true })
             .style(Style::default().fg(TEXT_DIM))
             .alignment(ratatui::layout::Alignment::Center);
         f.render_widget(empty_msg, inner_area);

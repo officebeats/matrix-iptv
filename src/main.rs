@@ -255,6 +255,7 @@ async fn run_app<B: ratatui::backend::Backend>(
     // screen costs ~0% CPU; previously this loop redrew at ~30-60fps forever.
     let mut dirty = true;
     loop {
+        dirty |= app.flush_search_if_due();
         if app.needs_stream_refresh {
             app.refresh_streams_from_cache();
             // refresh defers itself while category debounce is running
@@ -336,7 +337,9 @@ async fn run_app<B: ratatui::backend::Backend>(
         }
 
         // 1.11 Debounced Sports Stream Link Fetching
-        if app.current_screen == CurrentScreen::SportsDashboard && !app.sports_matches.is_empty() {
+        if app.current_screen == CurrentScreen::SportsDashboard
+            && !app.sports_matches.is_empty() && !app.is_search_interacting()
+        {
             if let Some(selected_match) = app
                 .sports_matches
                 .get(app.sports_list_state.selected().unwrap_or(0))

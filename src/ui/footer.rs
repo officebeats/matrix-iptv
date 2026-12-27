@@ -114,11 +114,10 @@ pub fn render_footer(f: &mut Frame, app: &App, area: Rect) {
                 hint!("enter", "done");
             } else {
                 hint!("esc", "back");
-                hint!("enter", "select");
-                hint!("/", "search");
-                hint!("PgDn", "page");
+                hint!("enter", "open category");
+                hint!("/", "filter");
+                hint!("F3", "loaded titles");
                 hint!("g", "grid/list");
-                hint!("G", "bottom");
             }
         }
         CurrentScreen::SeriesStreams => {

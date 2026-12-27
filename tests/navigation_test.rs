@@ -59,6 +59,50 @@ async fn handle_key(app: &mut App, key: KeyEvent) {
     let _ = matrix_iptv_lib::handlers::input::handle_key_event(app, key, &tx, &player).await;
 }
 
+#[tokio::test]
+async fn test_series_search_fast_edits_and_capped_results() {
+    let mut app = App::new();
+    app.current_screen = CurrentScreen::SeriesStreams;
+    app.active_pane = Pane::Streams;
+    app.all_series_streams = (0..1100).map(|id| make_stream(id, &format!("The Channel {id}"))).collect();
+    app.all_series_streams.push(make_stream(1100, "Prime | The-Chosen (2019)"));
+    for stream in &mut app.all_series_streams {
+        Arc::make_mut(stream).is_english = true;
+    }
+    app.update_search();
+
+    handle_key(&mut app, make_key(KeyCode::Char('/'))).await;
+    for ch in "the".chars() {
+        handle_key(&mut app, make_key(KeyCode::Char(ch))).await;
+    }
+    app.search_state.debounce_timer = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+    assert!(app.flush_search_if_due());
+    assert_eq!(app.series_streams.len(), 1000);
+
+    for ch in " chosen".chars() {
+        handle_key(&mut app, make_key(KeyCode::Char(ch))).await;
+    }
+    handle_key(&mut app, make_key(KeyCode::Enter)).await;
+    assert!(!app.search_mode);
+    assert_eq!(app.series_streams[0].name, "Prime | The-Chosen (2019)");
+}
+
+#[tokio::test]
+async fn test_movie_typeahead_moves_selection_without_filtering() {
+    let mut app = App::new();
+    app.current_screen = CurrentScreen::VodStreams;
+    app.active_pane = Pane::Streams;
+    app.vod_streams = vec![make_stream(1, "Alpha"), make_stream(2, "The Matrix"), make_stream(3, "Theme")];
+    for ch in "the m".chars() {
+        handle_key(&mut app, make_key(KeyCode::Char(ch))).await;
+    }
+    assert_eq!(app.selected_vod_stream_index, 1);
+    assert_eq!(app.vod_streams.len(), 3);
+    assert!(!app.search_mode);
+    handle_key(&mut app, make_key(KeyCode::Esc)).await;
+    assert_eq!(app.current_screen, CurrentScreen::VodStreams);
+}
+
 fn setup_live_screen(app: &mut App, stream_count: usize) {
     app.current_screen = CurrentScreen::Streams;
     app.active_pane = Pane::Streams;

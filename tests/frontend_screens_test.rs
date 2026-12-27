@@ -217,14 +217,15 @@ fn test_large_stream_list_rendering() {
     app.active_pane = Pane::Streams;
     app.update_search();
 
-    // Verify: streams populated (capped at 1000 by update_search)
+    // Verify: full catalog is navigable (base view is uncapped since
+    // v4.3.17; only query results stay capped at 1000)
     assert_eq!(
         app.streams.len(),
-        1000,
-        "Streams should be capped at 1000 by update_search"
+        2000,
+        "Base view should expose the full catalog, uncapped"
     );
 
-    // Verify: cached_parsed is populated on all 1000
+    // Verify: cached_parsed is populated on all 2000
     for (i, s) in app.streams.iter().enumerate() {
         assert!(
             s.cached_parsed.is_some(),
@@ -242,6 +243,7 @@ fn test_large_stream_list_rendering() {
 #[test]
 fn test_large_category_list_rendering() {
     let mut app = App::new();
+    app.config.playlist_mode = matrix_iptv_lib::config::PlaylistMode::Default;
     app.all_categories = generate_categories(200);
     app.current_screen = CurrentScreen::Categories;
     app.active_pane = Pane::Categories;
@@ -258,6 +260,7 @@ fn test_large_category_list_rendering() {
 #[test]
 fn test_search_filtering_live_tv() {
     let mut app = App::new();
+    app.config.playlist_mode = matrix_iptv_lib::config::PlaylistMode::Default;
     app.all_streams = vec![
         make_stream(1, "ESPN HD"),
         make_stream(2, "CNN International"),
@@ -373,6 +376,7 @@ fn test_search_filtering_series() {
 #[test]
 fn test_navigation_boundaries() {
     let mut app = App::new();
+    app.config.playlist_mode = matrix_iptv_lib::config::PlaylistMode::Default;
     app.all_streams = vec![
         make_stream(1, "Stream 1"),
         make_stream(2, "Stream 2"),
@@ -621,11 +625,10 @@ fn test_sports_dashboard_empty() {
     render_frame(&mut app);
 }
 
-// ─── Test 14: Cross-Pane Search (Categories view searching streams) ────────────
-
 #[test]
-fn test_cross_pane_search() {
+fn test_category_and_global_search_have_distinct_scopes() {
     let mut app = App::new();
+    app.config.playlist_mode = matrix_iptv_lib::config::PlaylistMode::Default;
     app.all_categories = vec![
         make_category("1", "US Sports"),
         make_category("2", "UK News"),
@@ -633,17 +636,14 @@ fn test_cross_pane_search() {
     app.global_all_streams = vec![make_stream(1, "ESPN HD"), make_stream(2, "BBC World")];
     app.current_screen = CurrentScreen::Categories;
     app.active_pane = Pane::Categories;
+    app.search_state.query = "sports".to_string();
+    app.update_search();
+    assert_eq!(app.categories[0].category_name, "US Sports");
 
-    // Search for a stream name while in categories pane
+    app.current_screen = CurrentScreen::GlobalSearch;
     app.search_state.query = "espn".to_string();
     app.update_search();
-
-    // Categories should be filtered
-    // Streams should also be searched cross-pane
-    assert!(
-        !app.streams.is_empty(),
-        "Cross-pane search should find ESPN in streams"
-    );
+    assert_eq!(app.global_search_results[0].name, "ESPN HD");
 }
 
 // ─── Test 15: Sports Now Playing Column ───────────────────────────────────────

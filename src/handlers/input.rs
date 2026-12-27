@@ -92,12 +92,15 @@ pub async fn handle_key_event(
     let is_f3 = key.code == KeyCode::F(3);
 
     if is_ctrl_space
-        || (key.modifiers.contains(KeyModifiers::CONTROL) && (is_ctrl_f || is_ctrl_p))
+        || (key.modifiers.contains(KeyModifiers::CONTROL) && (is_ctrl_f || is_ctrl_p
+            || matches!(key.code, KeyCode::Char('r') | KeyCode::Char('R'))))
         || is_f3
     {
-        let on_home = app.current_screen == CurrentScreen::Home;
-        app.previous_screen = Some(app.current_screen.clone());
+        if app.current_screen != CurrentScreen::GlobalSearch {
+            app.previous_screen = Some(app.current_screen.clone());
+        }
         app.current_screen = CurrentScreen::GlobalSearch;
+        app.typeahead.clear();
         app.search_mode = true;
         app.search_state.query.clear();
         app.last_search_query.clear(); // Reset for fresh search
@@ -106,48 +109,12 @@ pub async fn handle_key_event(
         app.show_matrix_rain = false;
         app.matrix_rain_screensaver_mode = false;
 
-        // "Value Prop": If searching from home screen and no data is loaded, boot-up the highlighted account
-        if on_home && app.global_all_streams.is_empty() {
-            if let Some(acc) = app.config.accounts.get(app.session.selected_account_index) {
-                let tx = tx.clone();
-                let base_url = acc.base_url.clone();
-                let username = acc.username.clone();
-                let password = acc.password.clone();
-                let account_type = acc.account_type;
-
-                tokio::spawn(async move {
-                    match account_type {
-                        crate::config::AccountType::M3uUrl => {
-                            let client = crate::api::M3uClient::new(base_url);
-                            if let Ok((true, _, _)) = client.authenticate().await {
-                                let iptv_client = crate::api::IptvClient::M3u(client);
-                                let _ = tx
-                                    .send(AsyncAction::LoginSuccess(iptv_client, None, None))
-                                    .await;
-                            }
-                        }
-                        _ => {
-                            let client =
-                                crate::api::XtreamClient::new(base_url, username, password);
-                            if let Ok((true, _, _)) = client.authenticate().await {
-                                let iptv_client = crate::api::IptvClient::Xtream(client.clone());
-                                let _ = tx
-                                    .send(AsyncAction::LoginSuccess(iptv_client, None, None))
-                                    .await;
-                            }
-                        }
-                    }
-                });
-            }
-        }
-
         return Ok(InputResult::Continue);
     }
 
     // Global Ctrl+Key Bindings (Claude Code style)
     let is_ctrl_c = key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
     let is_ctrl_l = key.code == KeyCode::Char('l') && key.modifiers.contains(KeyModifiers::CONTROL);
-    let is_ctrl_r = key.code == KeyCode::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL);
     let is_ctrl_g = key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::CONTROL);
     let is_ctrl_b = key.code == KeyCode::Char('b') && key.modifiers.contains(KeyModifiers::CONTROL);
 
@@ -168,52 +135,6 @@ pub async fn handle_key_event(
     // Ctrl+L: Force redraw/clear screen
     if is_ctrl_l {
         app.needs_clear = true;
-        return Ok(InputResult::Continue);
-    }
-
-    // Ctrl+R: Reverse search (alias for Ctrl+Space)
-    if is_ctrl_r {
-        let on_home = app.current_screen == CurrentScreen::Home;
-        app.previous_screen = Some(app.current_screen.clone());
-        app.current_screen = CurrentScreen::GlobalSearch;
-        app.search_mode = true;
-        app.search_state.query.clear();
-        app.last_search_query.clear();
-        app.update_search();
-        app.show_matrix_rain = false;
-        app.matrix_rain_screensaver_mode = false;
-        if on_home && app.global_all_streams.is_empty() {
-            if let Some(acc) = app.config.accounts.get(app.session.selected_account_index) {
-                let tx = tx.clone();
-                let base_url = acc.base_url.clone();
-                let username = acc.username.clone();
-                let password = acc.password.clone();
-                let account_type = acc.account_type;
-                tokio::spawn(async move {
-                    match account_type {
-                        crate::config::AccountType::M3uUrl => {
-                            let client = crate::api::M3uClient::new(base_url);
-                            if let Ok((true, _, _)) = client.authenticate().await {
-                                let iptv_client = crate::api::IptvClient::M3u(client);
-                                let _ = tx
-                                    .send(AsyncAction::LoginSuccess(iptv_client, None, None))
-                                    .await;
-                            }
-                        }
-                        _ => {
-                            let client =
-                                crate::api::XtreamClient::new(base_url, username, password);
-                            if let Ok((true, _, _)) = client.authenticate().await {
-                                let iptv_client = crate::api::IptvClient::Xtream(client.clone());
-                                let _ = tx
-                                    .send(AsyncAction::LoginSuccess(iptv_client, None, None))
-                                    .await;
-                            }
-                        }
-                    }
-                });
-            }
-        }
         return Ok(InputResult::Continue);
     }
 
@@ -440,6 +361,9 @@ pub async fn handle_key_event(
 
     // GLOBAL KEYS
     if app.input_mode == InputMode::Normal && !app.search_mode {
+        if !app.session.state_loading && super::search::handle_typeahead(app, key) {
+            return Ok(InputResult::Continue);
+        }
         if let KeyCode::Char('q') | KeyCode::Char('Q') = key.code {
             app.should_quit = true;
             return Ok(InputResult::Quit);
@@ -1181,33 +1105,24 @@ pub async fn handle_key_event(
                     }
                     KeyCode::Enter => {
                         app.search_mode = false;
+                        app.update_search();
                     }
                     KeyCode::Backspace => {
                         app.search_state.query.pop();
-                        app.update_search();
+                        app.search_state.debounce_timer = Some(std::time::Instant::now());
                     }
                     KeyCode::Char(c) => {
                         app.search_state.query.push(c);
-                        app.update_search();
+                        app.search_state.debounce_timer = Some(std::time::Instant::now());
                     }
                     _ => {}
                 }
             } else {
                 match key.code {
                     KeyCode::Char('/') | KeyCode::Char('f') => {
-                        if app.active_pane == Pane::Categories {
-                            app.previous_screen = Some(app.current_screen.clone());
-                            app.current_screen = CurrentScreen::GlobalSearch;
-                            app.search_mode = true;
-                            app.search_state.query.clear();
-                            app.last_search_query.clear();
-                            app.update_search();
-                        } else {
-                            app.search_mode = true;
-                            app.search_state.query.clear();
-                            app.last_search_query.clear();
-                            app.update_search();
-                        }
+                        app.search_mode = true;
+                        app.search_state.query.clear();
+                        app.update_search();
                     }
                     KeyCode::Esc | KeyCode::Backspace => {
                         if app.active_pane == Pane::Streams && !app.streams.is_empty() {
@@ -1371,6 +1286,8 @@ pub async fn handle_key_event(
                                     let cat_id = app.categories[app.selected_category_index]
                                         .category_id
                                         .clone();
+                                    app.search_state.query.clear();
+                                    app.last_search_query.clear();
                                     if cat_id == "ALL" && !app.global_all_streams.is_empty() {
                                         // Fast path: use cached global streams with proper filtering
                                         app.select_category(app.selected_category_index);
@@ -1634,22 +1551,21 @@ pub async fn handle_key_event(
                     }
                     KeyCode::Enter => {
                         app.search_mode = false;
+                        app.update_search();
                     }
                     KeyCode::Backspace => {
                         app.search_state.query.pop();
-                        app.update_search();
+                        app.search_state.debounce_timer = Some(std::time::Instant::now());
                     }
                     KeyCode::Char(c) => {
                         app.search_state.query.push(c);
-                        app.update_search();
+                        app.search_state.debounce_timer = Some(std::time::Instant::now());
                     }
                     _ => {}
                 }
             } else {
                 match key.code {
                     KeyCode::Char('/') | KeyCode::Char('f') => {
-                        app.previous_screen = Some(app.current_screen.clone());
-                        app.current_screen = CurrentScreen::GlobalSearch;
                         app.search_mode = true;
                         app.active_pane = Pane::Categories;
                         app.search_state.query.clear();
@@ -1767,6 +1683,8 @@ pub async fn handle_key_event(
                     }
                     KeyCode::Enter => {
                         let index = app.selected_vod_category_index;
+                        app.search_state.query.clear();
+                        app.last_search_query.clear();
                         super::async_actions::open_movie_category(app, index);
                     }
                     _ => {}
@@ -1784,14 +1702,15 @@ pub async fn handle_key_event(
                     }
                     KeyCode::Enter => {
                         app.search_mode = false;
+                        app.update_search();
                     }
                     KeyCode::Backspace => {
                         app.search_state.query.pop();
-                        app.update_search();
+                        app.search_state.debounce_timer = Some(std::time::Instant::now());
                     }
                     KeyCode::Char(c) => {
                         app.search_state.query.push(c);
-                        app.update_search();
+                        app.search_state.debounce_timer = Some(std::time::Instant::now());
                     }
                     _ => {}
                 }
@@ -1948,27 +1867,25 @@ pub async fn handle_key_event(
                         app.search_mode = false;
                         app.search_state.query.clear();
                         app.last_search_query.clear();
-                        app.series_categories = app.all_series_categories.clone();
-                        app.series_streams = app.all_series_streams.clone();
+                        app.update_search();
                     }
                     KeyCode::Enter => {
                         app.search_mode = false;
+                        app.update_search();
                     }
                     KeyCode::Backspace => {
                         app.search_state.query.pop();
-                        app.update_search();
+                        app.search_state.debounce_timer = Some(std::time::Instant::now());
                     }
                     KeyCode::Char(c) => {
                         app.search_state.query.push(c);
-                        app.update_search();
+                        app.search_state.debounce_timer = Some(std::time::Instant::now());
                     }
                     _ => {}
                 }
             } else {
                 match key.code {
                     KeyCode::Char('/') | KeyCode::Char('f') => {
-                        app.previous_screen = Some(app.current_screen.clone());
-                        app.current_screen = CurrentScreen::GlobalSearch;
                         app.search_mode = true;
                         app.search_state.query.clear();
                         app.last_search_query.clear();
@@ -2079,10 +1996,13 @@ pub async fn handle_key_event(
                     KeyCode::Enter => {
                         if !app.series_categories.is_empty() {
                             let idx = app.selected_series_category_index;
+                            app.search_state.query.clear();
+                            app.last_search_query.clear();
                             if !app.global_all_series_streams.is_empty() {
                                 app.select_series_category(idx);
                                 app.current_screen = CurrentScreen::SeriesStreams;
                                 app.active_pane = Pane::Streams;
+                                app.jump_to_series_top();
                             } else if let Some(streams) = app
                                 .global_series_streams_by_cat
                                 .get(&app.series_categories[idx].category_id)
@@ -2141,25 +2061,25 @@ pub async fn handle_key_event(
                         app.search_mode = false;
                         app.search_state.query.clear();
                         app.last_search_query.clear();
-                        app.series_categories = app.all_series_categories.clone();
-                        app.series_streams = app.all_series_streams.clone();
+                        app.update_search();
                     }
                     KeyCode::Enter => {
                         app.search_mode = false;
+                        app.update_search();
                     }
                     KeyCode::Backspace => {
                         app.search_state.query.pop();
-                        app.update_search();
+                        app.search_state.debounce_timer = Some(std::time::Instant::now());
                     }
                     KeyCode::Char(c) => {
                         app.search_state.query.push(c);
-                        app.update_search();
+                        app.search_state.debounce_timer = Some(std::time::Instant::now());
                     }
                     _ => {}
                 }
             } else {
                 match key.code {
-                    KeyCode::Char('/') | KeyCode::Char('f') => {
+                    KeyCode::Char('/') | KeyCode::Char('f') if app.active_pane != Pane::Episodes => {
                         app.search_mode = true;
                         app.search_state.query.clear();
                         app.last_search_query.clear();
@@ -2182,9 +2102,11 @@ pub async fn handle_key_event(
                                 app.selected_series_stream_index = 0;
                                 app.series_stream_list_state.select(None);
                                 app.active_pane = Pane::Categories;
+                                app.current_screen = CurrentScreen::SeriesCategories;
                                 app.search_mode = false;
                                 app.search_state.query.clear();
                                 app.last_search_query.clear();
+                                app.update_search();
                             }
                             Pane::Categories => {
                                 app.series_streams.clear();
@@ -2434,14 +2356,15 @@ pub async fn handle_key_event(
                     }
                     KeyCode::Enter => {
                         app.search_mode = false;
+                        app.update_search();
                     }
                     KeyCode::Backspace => {
                         app.search_state.query.pop();
-                        app.update_search();
+                        app.search_state.debounce_timer = Some(std::time::Instant::now());
                     }
                     KeyCode::Char(c) => {
                         app.search_state.query.push(c);
-                        app.update_search();
+                        app.search_state.debounce_timer = Some(std::time::Instant::now());
                     }
                     _ => {}
                 }

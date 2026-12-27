@@ -6,6 +6,7 @@ use std::sync::Arc;
 #[test]
 fn test_navigation_sync_live_tv() {
     let mut app = App::new();
+    app.config.playlist_mode = matrix_iptv_lib::config::PlaylistMode::Default;
     app.all_categories = vec![
         Arc::new(Category {
             category_id: "1".to_string(),
@@ -54,6 +55,7 @@ fn test_navigation_sync_live_tv() {
 #[test]
 fn test_navigation_sync_vod() {
     let mut app = App::new();
+    app.config.playlist_mode = matrix_iptv_lib::config::PlaylistMode::Default;
     app.all_vod_categories = vec![Arc::new(Category {
         category_id: "10".to_string(),
         category_name: "Movie1".to_string(),
@@ -89,6 +91,7 @@ fn test_navigation_sync_vod() {
 #[test]
 fn test_navigation_sync_series() {
     let mut app = App::new();
+    app.config.playlist_mode = matrix_iptv_lib::config::PlaylistMode::Default;
     app.all_series_categories = vec![Arc::new(Category {
         category_id: "20".to_string(),
         category_name: "Series1".to_string(),

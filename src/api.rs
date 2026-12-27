@@ -1064,6 +1064,9 @@ impl XtreamClient {
                 .execute_request(&url, 90)
                 .await
                 .map_err(|e| anyhow::anyhow!(e))?;
+            if !resp.status().is_success() {
+                anyhow::bail!("Provider returned HTTP {} for All Series", resp.status().as_u16());
+            }
             let bytes = resp
                 .bytes()
                 .await
@@ -1094,6 +1097,9 @@ impl XtreamClient {
         &self,
         category_id: &str,
     ) -> Result<Vec<Stream>, anyhow::Error> {
+        if category_id == "ALL" {
+            return self.get_series_all().await;
+        }
         let url = format!(
             "{}/player_api.php?username={}&password={}&action=get_series&category_id={}",
             self.base_url, self.username, self.password, category_id

@@ -1104,21 +1104,29 @@ pub fn render_global_search_pane(f: &mut Frame, app: &mut App, area: Rect) {
 
     let title = if app.search_state.query.is_empty() {
         format!(
-            "search ({}) — type to filter",
+            "loaded titles ({}) — type to filter",
             app.global_search_results.len()
         )
     } else {
         format!(
-            "search: \"{}\" ({}/{})",
+            "loaded titles: \"{}\" ({}/{})",
             app.search_state.query,
-            selected.saturating_add(1),
+            if app.global_search_results.is_empty() { 0 } else { selected.saturating_add(1) },
             app.global_search_results.len()
         )
     };
     let inner_area = crate::ui::common::render_matrix_box(f, area, &title, SOFT_GREEN);
 
     if app.global_search_results.is_empty() {
-        return; // Empty state handled by default box
+        let message = if app.session.current_client.is_none() {
+            "Connect a playlist first to load its catalog."
+        } else if app.search_state.query.trim().is_empty() {
+            "Type to search loaded titles. Search does not contact the provider."
+        } else {
+            "No loaded titles match. For more shows, open TV Series → All Series and filter the list."
+        };
+        f.render_widget(Paragraph::new(message).wrap(ratatui::widgets::Wrap { trim: true }), inner_area);
+        return;
     }
 
     let constraints = [

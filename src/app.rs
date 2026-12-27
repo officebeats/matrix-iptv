@@ -330,8 +330,8 @@ pub struct App {
     // UX improvements
     #[cfg(not(target_arch = "wasm32"))]
     pub scan_start_time: Option<std::time::Instant>, // For loading ETA
-    #[cfg(not(target_arch = "wasm32"))]
-    pub last_search_update: Option<std::time::Instant>, // 150ms debounce gate
+    pub(crate) typeahead: String,
+    pub(crate) typeahead_last_key: Option<std::time::Instant>,
     pub category_channel_counts: std::collections::HashMap<String, usize>, // Counts per category_id
 
     // --- Decomposed State Structs (Phase 6) ---
@@ -604,8 +604,8 @@ impl App {
             // UX improvements
             #[cfg(not(target_arch = "wasm32"))]
             scan_start_time: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            last_search_update: None,
+            typeahead: String::new(),
+            typeahead_last_key: None,
             category_channel_counts: std::collections::HashMap::new(),
 
             // --- Decomposed State Structs ---
@@ -1805,45 +1805,38 @@ impl App {
         let _ = self.config.save();
     }
 
-    /// Update search with debouncing and fuzzy matching
-    /// Phase 3: Incremental Search Narrowing - only re-filter when query changes meaningfully
-    pub fn update_search(&mut self) {
-        // 150ms debounce gate — only during active search to avoid
-        // skipping handler-triggered population calls (TotalChannelsLoaded etc.)
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.search_mode {
-            if let Some(last) = self.last_search_update {
-                if last.elapsed() < std::time::Duration::from_millis(150) {
-                    return;
-                }
-            }
-            self.last_search_update = Some(std::time::Instant::now());
-        }
+    pub fn is_search_interacting(&self) -> bool {
+        self.search_mode || !self.typeahead.is_empty()
+    }
 
-        let query = self.search_state.query.to_lowercase();
+    /// Apply the most recent text after a short pause, even if no further key arrives.
+    pub fn flush_search_if_due(&mut self) -> bool {
+        if !self.search_mode {
+            self.search_state.debounce_timer = None;
+        }
+        let expired = !self.typeahead.is_empty() && self.typeahead_last_key
+            .is_some_and(|at| at.elapsed() >= crate::handlers::search::TYPEAHEAD_IDLE);
+        if expired {
+            self.typeahead.clear();
+        }
+        if self.search_state.debounce_timer.is_some_and(|at| at.elapsed().as_millis() >= 120) {
+            self.update_search();
+            return true;
+        }
+        expired
+    }
+
+    pub fn update_search(&mut self) {
+        self.search_state.debounce_timer = None;
+        let query = self.search_state.query.trim().to_lowercase();
         let query_changed = query != self.last_search_query;
         // Update the last search query
         self.last_search_query = query.clone();
 
-        // Minimum character threshold: skip filtering for very short queries
-        // unless clearing (empty query should reset the view)
-        const MIN_QUERY_LENGTH: usize = 2;
-        if !query.is_empty() && query.len() < MIN_QUERY_LENGTH {
-            return; // Wait for more characters before filtering
-        }
         let is_merica = self.config.playlist_mode.is_merica_variant();
 
         match self.current_screen {
             CurrentScreen::Categories | CurrentScreen::Streams => {
-                // Detect context change and clear stack
-                if self.search_state.last_screen.as_ref() != Some(&self.current_screen)
-                    || self.search_state.last_pane.as_ref() != Some(&self.active_pane)
-                {
-                    self.search_state.narrow_stack.clear();
-                }
-                self.search_state.last_screen = Some(self.current_screen.clone());
-                self.search_state.last_pane = Some(self.active_pane);
-
                 match self.active_pane {
                     Pane::Categories => {
                         // Categories usually small enough for full re-filter - Parallelize ONLY if massive
@@ -1877,8 +1870,25 @@ impl App {
                                 });
                         }
 
-                        // Cross-pane stream search (All Channels)
-                        if !query.is_empty() && !self.global_all_streams.is_empty() {
+                        // Cross-pane stream search (All Channels): a query in
+                        // the Categories pane searches the whole library and
+                        // previews matches in the stream list. Empty query
+                        // mirrors the selected category (populated by
+                        // select_category/refresh) and must not clobber it.
+                        if query.is_empty() {
+                            if !self.all_streams.is_empty() {
+                                if !is_merica {
+                                    self.streams = self.all_streams.clone();
+                                } else {
+                                    self.streams = self
+                                        .all_streams
+                                        .iter()
+                                        .filter(|s| s.is_american)
+                                        .cloned()
+                                        .collect();
+                                }
+                            }
+                        } else if !self.global_all_streams.is_empty() {
                             let mut stream_results: Vec<Arc<Stream>> = self
                                 .global_all_streams
                                 .par_iter()
@@ -1895,21 +1905,6 @@ impl App {
                                 .collect();
                             stream_results.sort_by_cached_key(|s| !s.search_name.contains(&query));
                             self.streams = stream_results.into_iter().take(1000).collect();
-                        } else if query.is_empty() && !self.all_streams.is_empty() {
-                            // Base view: full catalog is navigable. Rendering
-                            // is windowed, so an uncapped Vec<Arc<Stream>>
-                            // costs only pointer clones, not row builds. The
-                            // old take(1000) made items past 1000 unreachable.
-                            if !is_merica {
-                                self.streams = self.all_streams.clone();
-                            } else {
-                                self.streams = self
-                                    .all_streams
-                                    .iter()
-                                    .filter(|s| s.is_american)
-                                    .cloned()
-                                    .collect();
-                            }
                         }
 
                         if query_changed {
@@ -1933,36 +1928,8 @@ impl App {
                                     .cloned()
                                     .collect();
                             }
-                            self.search_state.narrow_stack.clear();
                         } else {
-                            // Incremental Narrowing Logic
-                            let (base_list, is_narrowing) = if query
-                                .starts_with(&self.last_search_query)
-                                && !self.last_search_query.is_empty()
-                                && !self.streams.is_empty()
-                            {
-                                // Narrowing: filter current result set
-                                (&self.streams, true)
-                            } else {
-                                // Widening or Jump: search stack or full list
-                                while let Some((len, _)) = self.search_state.narrow_stack.last() {
-                                    if *len >= query.len() {
-                                        self.search_state.narrow_stack.pop();
-                                    } else {
-                                        break;
-                                    }
-                                }
-
-                                if let Some((_, cached_results)) =
-                                    self.search_state.narrow_stack.last()
-                                {
-                                    (cached_results, false)
-                                } else {
-                                    (&self.all_streams, false)
-                                }
-                            };
-
-                            let mut results: Vec<Arc<Stream>> = base_list
+                            let mut results: Vec<Arc<Stream>> = self.all_streams
                                 .par_iter()
                                 .filter(|s| {
                                     if is_merica && !s.is_american {
@@ -1981,12 +1948,6 @@ impl App {
 
                             self.streams = results.into_iter().take(1000).collect();
 
-                            // Push to stack if not narrowing (or if we want to store progress)
-                            if !is_narrowing || self.search_state.narrow_stack.is_empty() {
-                                self.search_state
-                                    .narrow_stack
-                                    .push((query.len(), self.streams.clone()));
-                            }
                         }
 
                         App::pre_cache_parsed(
@@ -2057,30 +2018,8 @@ impl App {
                                 .collect();
                         }
                         crate::api::sort_movies_by_added(&mut self.vod_streams, self.vod_added_newest_first);
-                        self.search_state.narrow_stack.clear();
                     } else {
-                        let (base_list, is_narrowing) = if query
-                            .starts_with(&self.last_search_query)
-                            && !self.last_search_query.is_empty()
-                            && !self.vod_streams.is_empty()
-                        {
-                            (&self.vod_streams, true)
-                        } else {
-                            while let Some((len, _)) = self.search_state.narrow_stack.last() {
-                                if *len >= query.len() {
-                                    self.search_state.narrow_stack.pop();
-                                } else {
-                                    break;
-                                }
-                            }
-                            if let Some((_, cached)) = self.search_state.narrow_stack.last() {
-                                (cached, false)
-                            } else {
-                                (&self.all_vod_streams, false)
-                            }
-                        };
-
-                        let mut results: Vec<Arc<Stream>> = base_list
+                        let mut results: Vec<Arc<Stream>> = self.all_vod_streams
                             .par_iter()
                             .filter(|s| {
                                 if is_merica && !s.is_english {
@@ -2097,11 +2036,6 @@ impl App {
                         crate::api::sort_movies_by_added(&mut results, self.vod_added_newest_first);
                         self.vod_streams = results.into_iter().take(1000).collect();
 
-                        if !is_narrowing || self.search_state.narrow_stack.is_empty() {
-                            self.search_state
-                                .narrow_stack
-                                .push((query.len(), self.vod_streams.clone()));
-                        }
                     }
 
                     App::pre_cache_parsed(
@@ -2167,51 +2101,19 @@ impl App {
                                     .cloned()
                                     .collect();
                             }
-                            self.search_state.narrow_stack.clear();
                         } else {
-                            let (base_list, is_narrowing) = if query
-                                .starts_with(&self.last_search_query)
-                                && !self.last_search_query.is_empty()
-                                && !self.series_streams.is_empty()
-                            {
-                                (&self.series_streams, true)
-                            } else {
-                                while let Some((len, _)) = self.search_state.narrow_stack.last() {
-                                    if *len >= query.len() {
-                                        self.search_state.narrow_stack.pop();
-                                    } else {
-                                        break;
-                                    }
-                                }
-                                if let Some((_, cached)) = self.search_state.narrow_stack.last() {
-                                    (cached, false)
-                                } else {
-                                    (&self.all_series_streams, false)
-                                }
-                            };
-
-                            let mut results: Vec<Arc<Stream>> = base_list
-                                .par_iter()
-                                .filter(|s| {
-                                    if is_merica && !s.is_english {
-                                        return false;
-                                    }
-                                    if s.search_name.contains(&query) {
-                                        return true;
-                                    }
-                                    query.len() >= 4 && s.fuzzy_match(&query, 60)
+                            let words = crate::handlers::search::words(&query);
+                            let mut results: Vec<_> = self.all_series_streams.par_iter()
+                                .filter(|s| !is_merica || s.is_english)
+                                .filter_map(|s| {
+                                    let rank = crate::handlers::search::title_rank(&s.search_name, &query, &words)
+                                        .or_else(|| (query.len() >= 4 && s.fuzzy_match(&query, 60)).then_some(4))?;
+                                    Some((rank, s))
                                 })
-                                .cloned()
                                 .collect();
-
-                            results.sort_by_cached_key(|s| !s.search_name.contains(&query));
-                            self.series_streams = results.into_iter().take(1000).collect();
-
-                            if !is_narrowing || self.search_state.narrow_stack.is_empty() {
-                                self.search_state
-                                    .narrow_stack
-                                    .push((query.len(), self.series_streams.clone()));
-                            }
+                            results.sort_by_key(|(rank, _)| *rank);
+                            self.series_streams = results.into_iter().take(1000)
+                                .map(|(_, stream)| Arc::clone(stream)).collect();
                         }
 
                         App::pre_cache_parsed(
@@ -2238,29 +2140,23 @@ impl App {
                 let results = if query.is_empty() {
                     Vec::new()
                 } else {
-                    // Multi-pass prioritized search
-                    let use_fuzzy = query.len() >= 3;
-                    let mut hits: Vec<Arc<Stream>> = self
-                        .global_all_streams
-                        .par_iter()
-                        .filter(|s| {
-                            s.search_name.contains(&query)
-                                || (use_fuzzy && s.fuzzy_match(&query, 70))
+                    let words = crate::handlers::search::words(&query);
+                    let partial_series = self.global_series_streams_by_cat.par_iter()
+                        .filter(|_| self.global_all_series_streams.is_empty())
+                        .flat_map_iter(|(_, streams)| streams);
+                    let mut hits: Vec<_> = self.global_all_streams.par_iter()
+                        .chain(self.global_all_vod_streams.par_iter())
+                        .chain(self.global_all_series_streams.par_iter())
+                        .chain(partial_series)
+                        .filter_map(|s| {
+                            let rank = crate::handlers::search::title_rank(&s.search_name, &query, &words)
+                                .or_else(|| (query.len() >= 4 && s.fuzzy_match(&query, 70)).then_some(4))?;
+                            Some((rank, s))
                         })
-                        .chain(self.global_all_vod_streams.par_iter().filter(|s| {
-                            s.search_name.contains(&query)
-                                || (use_fuzzy && s.fuzzy_match(&query, 70))
-                        }))
-                        .chain(self.global_all_series_streams.par_iter().filter(|s| {
-                            s.search_name.contains(&query)
-                                || (use_fuzzy && s.fuzzy_match(&query, 70))
-                        }))
-                        .cloned()
                         .collect();
 
-                    // Prioritize exact substring matches
-                    hits.sort_by_cached_key(|s| !s.search_name.contains(&query));
-                    hits.into_iter().take(100).collect()
+                    hits.sort_by_key(|(rank, _)| *rank);
+                    hits.into_iter().take(100).map(|(_, stream)| Arc::clone(stream)).collect()
                 };
 
                 self.global_search_results = results;
