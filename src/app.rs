@@ -172,6 +172,8 @@ pub struct App {
     pub vod_streams: Vec<Arc<Stream>>,
     pub selected_vod_stream_index: usize,
     pub vod_stream_list_state: ListState,
+    pub(crate) vod_details_scroll: Option<(crate::flex_id::FlexId, u16)>,
+    pub(crate) vod_added_newest_first: bool,
 
     // Series Data
     pub all_series_categories: Vec<Arc<Category>>,
@@ -458,6 +460,8 @@ impl App {
             vod_streams: Vec::new(),
             selected_vod_stream_index: 0,
             vod_stream_list_state: ListState::default(),
+            vod_details_scroll: None,
+            vod_added_newest_first: true,
 
             // Series Data
             all_series_categories: Vec::new(),
@@ -2052,6 +2056,7 @@ impl App {
                                 .cloned()
                                 .collect();
                         }
+                        crate::api::sort_movies_by_added(&mut self.vod_streams, self.vod_added_newest_first);
                         self.search_state.narrow_stack.clear();
                     } else {
                         let (base_list, is_narrowing) = if query
@@ -2089,7 +2094,7 @@ impl App {
                             .cloned()
                             .collect();
 
-                        results.sort_by_cached_key(|s| !s.search_name.contains(&query));
+                        crate::api::sort_movies_by_added(&mut results, self.vod_added_newest_first);
                         self.vod_streams = results.into_iter().take(1000).collect();
 
                         if !is_narrowing || self.search_state.narrow_stack.is_empty() {

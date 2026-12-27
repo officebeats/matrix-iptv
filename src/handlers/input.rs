@@ -1812,6 +1812,20 @@ pub async fn handle_key_event(
                         app.active_pane = Pane::Categories;
                         app.current_screen = CurrentScreen::VodCategories;
                     }
+                    KeyCode::Up | KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                        if let Some((_, offset)) = &mut app.vod_details_scroll {
+                            *offset = if key.code == KeyCode::Up {
+                                offset.saturating_sub(3)
+                            } else {
+                                offset.saturating_add(3)
+                            };
+                        }
+                    }
+                    KeyCode::Char('a') => {
+                        app.vod_added_newest_first = !app.vod_added_newest_first;
+                        crate::api::sort_movies_by_added(&mut app.vod_streams, app.vod_added_newest_first);
+                        app.jump_to_vod_top();
+                    }
                     KeyCode::Char('j') | KeyCode::Down => app.next_vod_stream(),
                     KeyCode::Char('k') | KeyCode::Up => app.previous_vod_stream(),
                     KeyCode::PageDown => app.page_down_vod_stream(),

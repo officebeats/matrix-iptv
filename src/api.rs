@@ -98,7 +98,26 @@ mod tests {
     }
 }
 
+pub(crate) fn sort_movies_by_added(movies: &mut [std::sync::Arc<Stream>], newest_first: bool) {
+    movies.sort_by_cached_key(|movie| match movie.added_at() {
+        Some(date) if newest_first => -date.timestamp(),
+        Some(date) => date.timestamp(),
+        None => i64::MAX,
+    });
+}
+
 impl Stream {
+    pub(crate) fn added_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let seconds = self.added.as_deref()?.trim().parse::<i64>().ok()?;
+        if seconds <= 0 {
+            return None;
+        }
+        chrono::DateTime::from_timestamp(seconds, 0).filter(|date| {
+            use chrono::Datelike;
+            date.year() <= 9999
+        })
+    }
+
     /// Get or parse stream metadata with caching
     pub fn get_or_parse_cached(
         &mut self,

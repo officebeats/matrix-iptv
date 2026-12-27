@@ -404,6 +404,39 @@ fn test_navigation_boundaries() {
 // ─── Test 8: VOD/Series Screen Rendering ──────────────────────────────────────
 
 #[test]
+fn test_vod_year_column_uses_provider_suffixes_without_renaming_bare_year_titles() {
+    let mut app = App::new();
+    app.current_screen = CurrentScreen::VodStreams;
+    app.active_pane = Pane::Streams;
+    app.vod_streams = vec![
+        make_vod_stream(1, "Another Day in America - 2025"),
+        make_vod_stream(2, "Before Dallas – 2026 [SUB]"),
+        make_vod_stream(3, "The Matrix (1999)"),
+        make_vod_stream(4, "Blade Runner 2049"),
+    ];
+
+    let text = render_frame_text(&mut app);
+    let year_col = text.lines().find(|line| line.contains("MOVIE TITLE")).unwrap()
+        .chars().collect::<Vec<_>>().windows(4)
+        .position(|chars| chars == ['Y', 'E', 'A', 'R']).unwrap();
+    for (title, year, expected_title) in [
+        ("Another Day in America", "2025", "Another Day in America"),
+        ("Before Dallas", "2026", "Before Dallas [SUB]"),
+        ("The Matrix", "1999", "The Matrix"),
+        ("Blade Runner", "    ", "Blade Runner 2049"),
+    ] {
+        let row = text.lines().find(|line| {
+            let table: String = line.chars().take(year_col).collect();
+            table.contains(title)
+        }).unwrap();
+        let year_cell: String = row.chars().skip(year_col).take(4).collect();
+        assert_eq!(year_cell, year, "{row}");
+        let title_cells: String = row.chars().take(year_col).collect();
+        assert!(title_cells.trim_end().ends_with(expected_title), "{row}");
+    }
+}
+
+#[test]
 fn test_vod_series_screen_rendering() {
     let mut app = App::new();
 
