@@ -38,9 +38,25 @@ impl ContentType {
     }
 }
 
+pub(crate) struct MovieLoad {
+    pub category: Arc<Category>,
+    pub started: std::time::Instant,
+    pub organizing: Arc<std::sync::atomic::AtomicBool>,
+    pub task: tokio::task::JoinHandle<Result<Vec<Arc<Stream>>, String>>,
+}
+
+impl Drop for MovieLoad {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// Session state for provider connection
 #[derive(Default)]
 pub struct SessionState {
+    pub(crate) movie_load: Option<MovieLoad>,
+    pub(crate) movie_catalog_until: HashMap<String, std::time::Instant>,
+    pub(crate) focused: crate::handlers::focus::FocusedContent,
     /// Active IPTV client
     pub current_client: Option<IptvClient>,
     /// User account details
@@ -63,6 +79,7 @@ pub struct SessionState {
     pub cache_loaded: bool,
     /// Global loading state
     pub state_loading: bool,
+    pub(crate) loading_started: Option<std::time::Instant>,
     /// Loading message display
     pub loading_message: Option<String>,
     /// Progress tracking
@@ -87,8 +104,32 @@ impl SessionState {
         self.current_client.is_some()
     }
 
+    pub fn is_loading_movies(&self) -> bool {
+        self.movie_load.is_some()
+    }
+
+    pub fn update_loading_clock(&mut self) {
+        if self.state_loading {
+            self.loading_started.get_or_insert_with(std::time::Instant::now);
+        } else {
+            self.loading_started = None;
+            self.loading_progress = None;
+        }
+    }
+
+    pub(crate) fn loading_elapsed(&self) -> Option<std::time::Duration> {
+        self.loading_started.map(|started| started.elapsed())
+    }
+
+    pub(crate) fn clear_content_cache(&mut self) {
+        self.movie_load = None;
+        self.movie_catalog_until.clear();
+        self.focused = Default::default();
+    }
+
     /// Clear session data (logout)
     pub fn clear(&mut self) {
+        self.clear_content_cache();
         self.current_client = None;
         self.account_info = None;
         self.server_info = None;
@@ -100,6 +141,7 @@ impl SessionState {
         self.background_refresh_active = false;
         self.cache_loaded = false;
         self.state_loading = false;
+        self.loading_started = None;
         self.loading_message = None;
         self.loading_progress = None;
         self.loading_tick = 0;
@@ -128,8 +170,6 @@ pub struct ContentState {
     pub stream_list_state: ListState,
     /// Category channel counts (Live only)
     pub category_channel_counts: HashMap<String, usize>,
-    /// EPG data cache (Live only)
-    pub epg_cache: HashMap<String, String>,
 }
 
 impl ContentState {
@@ -172,7 +212,6 @@ impl ContentState {
         self.streams.clear();
         self.selected_stream_index = 0;
         self.category_channel_counts.clear();
-        self.epg_cache.clear();
     }
 
     /// Check if content is loaded
@@ -386,8 +425,6 @@ pub struct SportsState {
     pub loading: bool,
     /// ESPN live scores
     pub live_scores: Vec<ScoreGame>,
-    /// Stream health cache (stream_id -> latency_ms)
-    pub stream_health_cache: HashMap<String, u64>,
 }
 
 impl SportsState {

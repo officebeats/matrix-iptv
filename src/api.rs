@@ -262,13 +262,6 @@ impl IptvClient {
         }
     }
 
-    pub async fn get_vod_streams_all(&self) -> Result<Vec<Stream>, anyhow::Error> {
-        match self {
-            IptvClient::Xtream(c) => c.get_vod_streams_all().await,
-            IptvClient::M3u(_) => Ok(Vec::new()),
-        }
-    }
-
     pub async fn get_series_categories(&self) -> Result<Vec<Category>, anyhow::Error> {
         match self {
             IptvClient::Xtream(c) => c.get_series_categories().await,
@@ -941,113 +934,40 @@ impl XtreamClient {
     }
 
     pub async fn get_vod_streams(&self, category_id: &str) -> Result<Vec<Stream>, anyhow::Error> {
-        let url = format!(
-            "{}/player_api.php?username={}&password={}&action=get_vod_streams&category_id={}",
-            self.base_url, self.username, self.password, category_id
-        );
-        let url_key = url.clone();
+        use crate::errors::IptvError;
 
-        // Check for pending request (coalescing)
-        let notify = match self.begin_coalesced_request(&url_key).await {
-            Some(n) => n,
-            None => {
-                return Err(anyhow::anyhow!("Request coalesced"));
-            }
-        };
-
-        let result = async {
-            let resp = self
-                .execute_request(&url, 90)
-                .await
-                .map_err(|e| anyhow::anyhow!(e))?;
-
-            let bytes = resp.bytes().await.map_err(|e| {
-                anyhow::anyhow!(
-                    "Failed to read VOD streams body (category {}): {}",
-                    category_id,
-                    e
-                )
-            })?;
-
-            if bytes.is_empty() || bytes == "{}" || bytes == "null" {
-                return Ok(Vec::new());
-            }
-
-            let streams =
-                tokio::task::spawn_blocking(move || serde_json::from_slice::<Vec<Stream>>(&bytes))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Spawn blocking failed: {}", e))?
-                    .map_err(|e| {
-                        anyhow::anyhow!(
-                            "Failed to parse VOD streams JSON (category {}): {}",
-                            category_id,
-                            e
-                        )
-                    })?;
-
-            Ok(streams)
-        }
-        .await;
-
-        // Notify any waiters
-        self.end_coalesced_request(&url_key, notify).await;
-
-        result
-    }
-
-    pub async fn get_vod_streams_all(&self) -> Result<Vec<Stream>, anyhow::Error> {
-        let url = format!(
+        let mut url = format!(
             "{}/player_api.php?username={}&password={}&action=get_vod_streams",
             self.base_url, self.username, self.password
         );
-        let url_key = url.clone();
-
-        // Check for pending request (coalescing)
-        let notify = match self.begin_coalesced_request(&url_key).await {
-            Some(n) => n,
-            None => {
-                return Err(anyhow::anyhow!("Request coalesced"));
-            }
-        };
-
-        let result = async {
-            let resp = self.client.get(&url).send().await.map_err(|e| {
-                let mut msg = format!("Failed to fetch all VOD streams: {}", e);
-                if e.is_connect() {
-                    msg = format!("Connection failed: {}", e);
-                }
-                if e.is_timeout() {
-                    msg = format!("Request timed out: {}", e);
-                }
-                if e.is_request() && e.to_string().contains("dns") {
-                    msg = format!("DNS Resolution Error: {}", e);
-                }
-                anyhow::anyhow!(msg)
-            })?;
-
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| anyhow::anyhow!("Failed to read all VOD streams body: {}", e))?;
-
-            if bytes.is_empty() || bytes == "{}" || bytes == "null" {
-                return Ok(Vec::new());
-            }
-
-            let streams =
-                tokio::task::spawn_blocking(move || serde_json::from_slice::<Vec<Stream>>(&bytes))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Spawn blocking failed: {}", e))?
-                    .map_err(|e| anyhow::anyhow!("Failed to parse all VOD streams JSON: {}", e))?;
-
-            Ok(streams)
+        if category_id != "ALL" {
+            url.push_str("&category_id=");
+            url.push_str(category_id);
         }
-        .await;
 
-        // Notify any waiters
-        self.end_coalesced_request(&url_key, notify).await;
+        // The movie selection owns this request. It can cancel by dropping
+        // the future without leaving a coalescing entry behind.
+        let response = self.execute_request(&url, 90).await.map_err(|err| {
+            anyhow::anyhow!(match err {
+                IptvError::ConnectionTimeout(..) => "The provider did not respond in time.",
+                IptvError::DnsResolution(..) => "Could not find the movie provider.",
+                _ => "Could not connect to the movie provider.",
+            })
+        })?;
+        if !response.status().is_success() {
+            anyhow::bail!("The provider returned HTTP {}.", response.status().as_u16());
+        }
 
-        result
+        let bytes = response.bytes().await.map_err(|err| {
+            anyhow::anyhow!("Could not download the movie list: {}.", err.without_url())
+        })?;
+        if bytes.is_empty() || bytes == "{}" || bytes == "null" {
+            return Ok(Vec::new());
+        }
+
+        tokio::task::spawn_blocking(move || serde_json::from_slice::<Vec<Stream>>(&bytes))
+            .await?
+            .map_err(|err| anyhow::anyhow!("Could not read the provider’s movie list: {err}."))
     }
 
     pub async fn get_series_categories(&self) -> Result<Vec<Category>, anyhow::Error> {
@@ -1200,7 +1120,7 @@ impl XtreamClient {
             .execute_request(&url, 60)
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
-        let info: SeriesInfo = resp.json().await.map_err(|e| {
+        let info: SeriesInfo = resp.error_for_status()?.json().await.map_err(|e| {
             anyhow::anyhow!(
                 "Failed to parse series info JSON (series {}): {}",
                 series_id,
@@ -1261,10 +1181,10 @@ impl XtreamClient {
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
 
-        let bytes = resp
+        let bytes = resp.error_for_status()?
             .bytes()
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to read VOD info body (VOD {}): {}", vod_id, e))?;
+            .map_err(|e| anyhow::anyhow!("Failed to read VOD info body (VOD {}): {}", vod_id, e.without_url()))?;
 
         if bytes.is_empty() || bytes == "{}" || bytes == "null" {
             return Ok(VodInfo::default());
@@ -1289,7 +1209,7 @@ impl XtreamClient {
             .execute_request(&url, 30)
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
-        let mut epg: EpgResponse = resp.json().await.map_err(|e| {
+        let mut epg: EpgResponse = resp.error_for_status()?.json().await.map_err(|e| {
             anyhow::anyhow!("Failed to parse EPG JSON (stream {}): {}", stream_id, e)
         })?;
 

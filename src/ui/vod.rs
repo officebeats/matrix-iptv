@@ -1,6 +1,5 @@
 use crate::app::{App, Pane};
 use crate::ui::colors::{DARK_GREEN, SOFT_GREEN, TEXT_DIM, TEXT_PRIMARY, TEXT_SECONDARY};
-use crate::ui::common::stylize_channel_name;
 use crate::ui::utils::visible_window;
 use ratatui::{
     layout::{Alignment, Constraint, Rect},
@@ -198,7 +197,9 @@ pub fn render_vod_details_pane(f: &mut Frame, app: &mut App, area: Rect) {
     let mut details_text: Vec<Line> = Vec::new();
     let current_selection = app.vod_streams.get(app.selected_vod_stream_index);
 
-    if let Some(vod_info) = &app.current_vod_info {
+    if let Some(vod_info) = current_selection
+        .and_then(|stream| app.session.focused.movie.get(&stream.stream_id))
+    {
         if let Some(info) = &vod_info.info {
             // ── Title ──────────────────────────────────────────────
             let raw_title = info
@@ -382,8 +383,17 @@ pub fn render_vod_details_pane(f: &mut Frame, app: &mut App, area: Rect) {
         }
 
         details_text.push(Line::from(""));
+        let status = if app.session.focused.movie.has_answer(&stream.stream_id)
+            || !matches!(app.session.current_client, Some(crate::api::IptvClient::Xtream(_)))
+            || stream.stream_id.is_null()
+        {
+            "Extended details unavailable".to_string()
+        } else {
+            let elapsed = app.session.focused.movie.elapsed(&stream.stream_id).unwrap_or_default();
+            format!("Loading extended details · {} elapsed", super::loading::format_duration(elapsed.as_secs()))
+        };
         details_text.push(Line::from(ratatui::text::Span::styled(
-            "Loading extended details...",
+            status,
             Style::default().fg(TEXT_DIM).add_modifier(Modifier::ITALIC),
         )));
     } else {

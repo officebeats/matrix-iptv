@@ -262,18 +262,21 @@ pub fn preprocess_streams(
         }
     });
 
-    // 3. Sort - Zero-Copy Architectural Pattern
+    // An empty favorites list needs no ID formatting or lookup. Provider
+    // IDs already stored as strings can be looked up without copying.
+    let is_favorite = |stream: &Stream| {
+        stream.stream_id.as_str().map_or_else(
+            || favorites.contains(&get_id_str(&stream.stream_id)),
+            |id| favorites.contains(id),
+        )
+    };
     streams.sort_by(|a, b| {
-        let a_id = get_id_str(&a.stream_id);
-        let b_id = get_id_str(&b.stream_id);
-        let a_fav = favorites.contains(&a_id);
-        let b_fav = favorites.contains(&b_id);
-
-        // Tier 1: Favorites Hoisting
-        match (a_fav, b_fav) {
-            (true, false) => return std::cmp::Ordering::Less,
-            (false, true) => return std::cmp::Ordering::Greater,
-            _ => {}
+        if !favorites.is_empty() {
+            match (is_favorite(a), is_favorite(b)) {
+                (true, false) => return std::cmp::Ordering::Less,
+                (false, true) => return std::cmp::Ordering::Greater,
+                _ => {}
+            }
         }
 
         // Tier 2: Numerical Order (Provider Num)

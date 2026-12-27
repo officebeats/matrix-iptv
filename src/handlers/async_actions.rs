@@ -1,11 +1,131 @@
-use crate::api::{Category, SeriesEpisode, Stream};
+use crate::api::{Category, Stream};
 use crate::app::{App, AsyncAction, CurrentScreen, Pane};
 use crate::cache::CachedCatalog;
-use crate::{parser, preprocessing};
+use crate::preprocessing;
 use futures::join;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
+
+pub(super) fn open_movie_category(app: &mut App, index: usize) {
+    if app.session.is_loading_movies() {
+        return;
+    }
+    let Some(category) = app.vod_categories.get(index) else {
+        return;
+    };
+    let category = Arc::clone(category);
+    app.selected_vod_category_index = index;
+    app.vod_category_list_state.select(Some(index));
+    app.login_error = None;
+
+    let category_id = &category.category_id;
+    let cached = if category_id == "ALL" && !app.global_all_vod_streams.is_empty() {
+        Some(&app.global_all_vod_streams)
+    } else {
+        app.global_vod_streams_by_cat.get(category_id)
+    };
+    if app.session.movie_catalog_until.get(category_id)
+        .is_some_and(|until| std::time::Instant::now() < *until)
+    {
+        if let Some(streams) = cached.cloned() {
+            show_movies(app, streams);
+            return;
+        }
+    }
+
+    let Some(client) = app.session.current_client.clone() else {
+        return;
+    };
+    let category_id = category_id.clone();
+    let favorites = app.config.favorites.vod_streams.clone();
+    let modes = app.config.processing_modes.clone();
+    let account_name = app.config.accounts.get(app.session.selected_account_index)
+        .map(|account| account.name.clone())
+        .unwrap_or_default();
+    let organizing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stage = Arc::clone(&organizing);
+    let task = tokio::spawn(async move {
+        let mut streams = client
+            .get_vod_streams(&category_id)
+            .await
+            .map_err(|err| err.to_string())?;
+        stage.store(true, std::sync::atomic::Ordering::Relaxed);
+        tokio::task::spawn_blocking(move || {
+            preprocessing::preprocess_streams(
+                &mut streams, &favorites, &modes, false, &account_name, None,
+            );
+            streams.into_iter().map(Arc::new).collect()
+        })
+        .await
+        .map_err(|_| "Could not organize the provider’s movie list.".to_owned())
+    });
+
+    app.session.movie_load = Some(crate::state::MovieLoad {
+        category,
+        started: std::time::Instant::now(),
+        organizing,
+        task,
+    });
+}
+
+/// Called by the UI loop; never waits on an in-progress provider request.
+pub async fn finish_movie_load(app: &mut App) -> bool {
+    if !app.session.movie_load.as_ref()
+        .is_some_and(|load| load.task.is_finished())
+    {
+        return false;
+    }
+    let mut load = app.session.movie_load.take().unwrap();
+    let category = &load.category;
+    let result = (&mut load.task).await
+        .unwrap_or_else(|_| Err("Movie loading stopped unexpectedly.".to_owned()));
+    match result {
+        Ok(streams) => {
+            let ttl = std::time::Duration::from_secs(if streams.is_empty() { 30 } else { 300 });
+            let until = std::time::Instant::now() + ttl;
+            if category.category_id == "ALL" {
+                app.global_all_vod_streams.clone_from(&streams);
+                app.global_vod_streams_by_cat.clear();
+                app.session.movie_catalog_until.clear();
+                for stream in &streams {
+                    if let Some(id) = &stream.category_id {
+                        app.global_vod_streams_by_cat.entry(id.clone()).or_default()
+                            .push(Arc::clone(stream));
+                    }
+                }
+                app.session.movie_catalog_until.extend(
+                    app.global_vod_streams_by_cat.keys().map(|id| (id.clone(), until)),
+                );
+                if streams.is_empty() {
+                    app.global_vod_streams_by_cat.insert("ALL".to_owned(), Vec::new());
+                }
+            } else {
+                app.global_vod_streams_by_cat.insert(category.category_id.clone(), streams.clone());
+            }
+            app.session.movie_catalog_until.insert(category.category_id.clone(), until);
+            if let Some(index) = app.vod_categories.iter().position(|cat| cat.category_id == category.category_id) {
+                app.selected_vod_category_index = index;
+                app.vod_category_list_state.select(Some(index));
+                show_movies(app, streams);
+            }
+        }
+        Err(error) => {
+            app.login_error = Some(format!("Could not load {}.\n\n{error}", category.category_name));
+        }
+    }
+    true
+}
+
+fn show_movies(app: &mut App, streams: Vec<Arc<Stream>>) {
+    app.current_screen = CurrentScreen::VodStreams;
+    app.active_pane = Pane::Streams;
+    app.selected_vod_stream_index = 0;
+    app.search_state.query.clear();
+    app.all_vod_streams = streams;
+    app.update_search();
+    app.vod_stream_list_state.select((!app.vod_streams.is_empty()).then_some(0));
+}
 
 pub async fn handle_async_action(
     app: &mut App,
@@ -14,6 +134,9 @@ pub async fn handle_async_action(
 ) {
     match action {
         AsyncAction::LoginSuccess(client, ui, si) => {
+            app.session.clear_content_cache();
+            app.global_all_vod_streams.clear();
+            app.global_vod_streams_by_cat.clear();
             app.session.current_client = Some(client);
             app.session.account_info = ui.clone();
             app.session.server_info = si.clone();
@@ -185,6 +308,7 @@ pub async fn handle_async_action(
             } else {
                 // Cache miss or stale - normal loading flow
                 app.session.state_loading = true;
+                app.session.loading_message = Some("Fetching playlist categories from provider…".into());
 
                 // Determine if we need a full refresh based on auto_refresh_hours config
                 let should_full_refresh = {
@@ -406,46 +530,6 @@ pub async fn handle_async_action(
                 app.session.background_refresh_active = false;
             }
             app.apply_category_filters();
-        }
-        AsyncAction::VodStreamsLoaded(mut streams, cat_id) => {
-            let favs = app.config.favorites.vod_streams.clone();
-            let pms = app.config.processing_modes.clone();
-            let account_name = app
-                .config
-                .accounts
-                .get(app.session.selected_account_index)
-                .map(|a| a.name.clone())
-                .unwrap_or_default();
-
-            crate::preprocessing::preprocess_streams(
-                &mut streams,
-                &favs,
-                &pms,
-                false,
-                &account_name,
-                None,
-            );
-
-            let wrapped: Vec<Arc<Stream>> = streams.into_iter().map(Arc::new).collect();
-            if cat_id == "ALL" {
-                app.global_all_vod_streams = wrapped.clone();
-            } else {
-                app.global_vod_streams_by_cat
-                    .insert(cat_id.clone(), wrapped.clone());
-            }
-            app.all_vod_streams = wrapped.clone();
-            app.vod_streams = wrapped;
-
-            if app.current_screen == CurrentScreen::VodCategories {
-                app.current_screen = CurrentScreen::VodStreams;
-                app.active_pane = Pane::Streams;
-            }
-
-            app.session.state_loading = false;
-            app.session.loading_message = None;
-            app.selected_vod_stream_index = 0;
-            app.vod_stream_list_state.select(Some(0));
-            app.update_search();
         }
         AsyncAction::SeriesCategoriesLoaded(cats) => {
             let wrapped: Vec<Arc<Category>> = cats.into_iter().map(Arc::new).collect();
@@ -942,6 +1026,7 @@ pub async fn handle_async_action(
             app.session.loading_message = None;
         }
         AsyncAction::PlaylistRefreshed(client, ui, si) => {
+            app.session.clear_content_cache();
             app.session.current_client = Some(client.clone());
             app.session.account_info = ui.clone();
             app.session.server_info = si.clone();
@@ -1038,72 +1123,6 @@ pub async fn handle_async_action(
                 }
             });
         }
-        AsyncAction::SeriesInfoLoaded(for_id, info) => {
-            // Stale guard: a slow response for a series the user has already
-            // navigated away from must never overwrite the current one.
-            if app.current_screen == CurrentScreen::SeriesStreams {
-                if let Some(sel) = app.series_streams.get(app.selected_series_stream_index) {
-                    if crate::api::get_id_str(&sel.stream_id) != for_id {
-                        app.session.state_loading = false;
-                        return;
-                    }
-                }
-            }
-            app.current_series_info = Some(info.clone());
-            app.session.state_loading = false;
-            let mut episodes = Vec::new();
-            if let serde_json::Value::Object(episodes_map) = &info.episodes {
-                for (_season_key, season_episodes) in episodes_map {
-                    if let serde_json::Value::Array(ep_array) = season_episodes {
-                        for ep_val in ep_array {
-                            if let Ok(mut episode) =
-                                serde_json::from_value::<SeriesEpisode>(ep_val.clone())
-                            {
-                                if app.config.playlist_mode.is_merica_variant() {
-                                    if let Some(ref title) = episode.title {
-                                        episode.title = Some(parser::clean_american_name(title));
-                                    }
-                                }
-                                episodes.push(episode);
-                            }
-                        }
-                    }
-                }
-            }
-            episodes.sort_by(|a, b| match a.season.cmp(&b.season) {
-                std::cmp::Ordering::Equal => a.episode_num.cmp(&b.episode_num),
-                other => other,
-            });
-            app.series_episodes = episodes;
-            app.selected_series_episode_index = 0;
-            if !app.series_episodes.is_empty() {
-                app.series_episode_list_state.select(Some(0));
-            }
-            app.session.state_loading = false;
-        }
-        AsyncAction::VodInfoLoaded(for_id, info) => {
-            // Stale guard (see SeriesInfoLoaded).
-            if app.current_screen == CurrentScreen::VodStreams {
-                if let Some(sel) = app.vod_streams.get(app.selected_vod_stream_index) {
-                    if crate::api::get_id_str(&sel.stream_id) != for_id {
-                        return;
-                    }
-                }
-            }
-            app.current_vod_info = Some(info);
-            app.session.state_loading = false;
-        }
-        AsyncAction::EpgLoaded(stream_id, program_title) => {
-            app.epg_cache.insert(stream_id, program_title);
-        }
-        AsyncAction::EpgBatchLoaded(entries) => {
-            for (stream_id, program_title) in entries {
-                app.epg_cache.insert(stream_id, program_title);
-            }
-        }
-        AsyncAction::StreamHealthLoaded(stream_id, latency) => {
-            app.sports.stream_health_cache.insert(stream_id, latency);
-        }
         AsyncAction::UpdateAvailable(v) => {
             app.new_version_available = Some(v);
             app.current_screen = CurrentScreen::UpdatePrompt;
@@ -1184,31 +1203,6 @@ pub async fn handle_async_action(
                         Err(e) => {
                             let _ = tx
                                 .send(AsyncAction::Error(format!("Live Streams Error: {}", e)))
-                                .await;
-                        }
-                    }
-                });
-            }
-        }
-
-        AsyncAction::LoadVodStreams(cat_id) => {
-            if let Some(client) = &app.session.current_client {
-                let client = client.clone();
-                let tx = tx.clone();
-                let cid = cat_id.clone();
-                tokio::spawn(async move {
-                    let result = if cid == "ALL" {
-                        client.get_vod_streams_all().await
-                    } else {
-                        client.get_vod_streams(&cid).await
-                    };
-                    match result {
-                        Ok(streams) => {
-                            let _ = tx.send(AsyncAction::VodStreamsLoaded(streams, cid)).await;
-                        }
-                        Err(e) => {
-                            let _ = tx
-                                .send(AsyncAction::Error(format!("VOD Streams Error: {}", e)))
                                 .await;
                         }
                     }
@@ -1525,7 +1519,7 @@ pub fn spawn_vod_scan(app: &App, tx: &mpsc::Sender<AsyncAction>) {
                         "Fetching all movies (fallback)...".to_string(),
                     ))
                     .await;
-                if let Ok(mut streams) = client.get_vod_streams_all().await {
+                if let Ok(mut streams) = client.get_vod_streams("ALL").await {
                     let count = streams.len();
                     let _ = tx
                         .send(AsyncAction::LoadingMessage(format!(

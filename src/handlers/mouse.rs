@@ -4,10 +4,23 @@ use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use tokio::sync::mpsc;
 
 pub fn handle_mouse_event(app: &mut App, mouse: MouseEvent, tx: &mpsc::Sender<AsyncAction>) {
+    if app.session.is_loading_movies() {
+        return;
+    }
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
             let x = mouse.column;
             let y = mouse.row;
+
+            if app.current_screen == CurrentScreen::VodCategories {
+                let position = ratatui::layout::Position { x, y };
+                let category = app.movie_category_cells.iter()
+                    .find_map(|(cell, index)| cell.contains(position).then_some(*index));
+                if let Some(index) = category {
+                    super::async_actions::open_movie_category(app, index);
+                }
+                return;
+            }
 
             match app.current_screen {
                 CurrentScreen::Home => {
@@ -30,7 +43,8 @@ pub fn handle_mouse_event(app: &mut App, mouse: MouseEvent, tx: &mpsc::Sender<As
                 | CurrentScreen::SeriesCategories
                 | CurrentScreen::SeriesStreams
                 | CurrentScreen::GlobalSearch => {
-                    if x >= app.area_categories.x
+                    if app.current_screen != CurrentScreen::VodStreams
+                        && x >= app.area_categories.x
                         && x < app.area_categories.x + app.area_categories.width
                         && y >= app.area_categories.y
                         && y < app.area_categories.y + app.area_categories.height
@@ -105,56 +119,6 @@ pub fn handle_mouse_event(app: &mut App, mouse: MouseEvent, tx: &mpsc::Sender<As
                                         });
                                     }
                                     app.current_screen = CurrentScreen::Streams;
-                                }
-                            }
-                            CurrentScreen::VodCategories | CurrentScreen::VodStreams => {
-                                if selected_idx < app.vod_categories.len() {
-                                    app.selected_vod_category_index = selected_idx;
-                                    app.vod_category_list_state.select(Some(selected_idx));
-
-                                    // Trigger load for VOD
-                                    if let Some(client) = &app.session.current_client {
-                                        let cat_id =
-                                            app.vod_categories[selected_idx].category_id.clone();
-                                        app.session.state_loading = true;
-                                        app.active_pane = Pane::Streams;
-                                        let client = client.clone();
-                                        let tx = tx.clone();
-                                        let pms = app.config.processing_modes.clone();
-                                        let favs = app.config.favorites.vod_streams.clone();
-                                        let acc_name_cloned = account_name.clone();
-                                        let tx_cloned = tx.clone();
-                                        tokio::spawn(async move {
-                                            let result = if cat_id == "ALL" {
-                                                client.get_vod_streams_all().await
-                                            } else {
-                                                client.get_vod_streams(&cat_id).await
-                                            };
-                                            match result {
-                                                Ok(mut streams) => {
-                                                    crate::preprocessing::preprocess_streams(
-                                                        &mut streams,
-                                                        &favs,
-                                                        &pms,
-                                                        false,
-                                                        &acc_name_cloned,
-                                                        Some(tx_cloned.clone()),
-                                                    );
-                                                    let _ = tx_cloned
-                                                        .send(AsyncAction::VodStreamsLoaded(
-                                                            streams, cat_id,
-                                                        ))
-                                                        .await;
-                                                }
-                                                Err(e) => {
-                                                    let _ = tx_cloned
-                                                        .send(AsyncAction::Error(e.to_string()))
-                                                        .await;
-                                                }
-                                            }
-                                        });
-                                    }
-                                    app.current_screen = CurrentScreen::VodStreams;
                                 }
                             }
                             CurrentScreen::SeriesCategories | CurrentScreen::SeriesStreams => {
@@ -278,33 +242,12 @@ pub fn handle_mouse_event(app: &mut App, mouse: MouseEvent, tx: &mpsc::Sender<As
                                     app.selected_series_stream_index = selected_idx;
                                     app.series_stream_list_state.select(Some(selected_idx));
 
-                                    // Trigger Series episode loading
-                                    if let Some(client) = &app.session.current_client {
-                                        let stream = &app.series_streams[selected_idx];
-                                        let id = get_id_str(&stream.stream_id);
-                                        app.session.state_loading = true;
-                                        app.active_pane = Pane::Episodes;
-                                        let tx_cloned = tx.clone();
-                                        let client = client.clone();
-                                        tokio::spawn(async move {
-                                            match client.get_series_info(&id).await {
-                                                Ok(info) => {
-                                                    let _ = tx_cloned
-                                                        .send(AsyncAction::SeriesInfoLoaded(id, info))
-                                                        .await;
-                                                }
-                                                Err(e) => {
-                                                    let _ = tx_cloned
-                                                        .send(AsyncAction::Error(e.to_string()))
-                                                        .await;
-                                                }
-                                            }
-                                        });
-                                    }
+                                    super::focus::open_episodes(app);
                                 }
                             }
                             CurrentScreen::GlobalSearch => {
                                 if selected_idx < app.global_search_results.len() {
+                                    app.selected_stream_index = selected_idx;
                                     app.global_search_list_state.select(Some(selected_idx));
                                     // Same pending logic
                                     if let Some(client) = &app.session.current_client {

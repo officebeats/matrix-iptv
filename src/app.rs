@@ -32,11 +32,8 @@ pub enum AsyncAction {
     CategoriesLoaded(Vec<Category>),
     StreamsLoaded(Vec<Stream>, String),
     VodCategoriesLoaded(Vec<Category>),
-    VodStreamsLoaded(Vec<Stream>, String),
     SeriesCategoriesLoaded(Vec<Category>),
     SeriesStreamsLoaded(Vec<Stream>, String),
-    SeriesInfoLoaded(String, crate::api::SeriesInfo),
-    VodInfoLoaded(String, crate::api::VodInfo),
     PlayerStarted,
     PlayerFailed(String),
     LoadingMessage(String),
@@ -58,9 +55,6 @@ pub enum AsyncAction {
         by_cat: std::collections::HashMap<String, Vec<Arc<Stream>>>,
     },
     PlaylistRefreshed(IptvClient, Option<UserInfo>, Option<ServerInfo>),
-    EpgLoaded(String, String),             // stream_id, program_title
-    EpgBatchLoaded(Vec<(String, String)>), // Vec of (stream_id, program_title)
-    StreamHealthLoaded(String, u64),       // stream_id, latency_ms
     UpdateAvailable(String),               // new_version
     NoUpdateFound,
     SportsMatchesLoaded(Vec<crate::sports::StreamedMatch>),
@@ -79,7 +73,6 @@ pub enum AsyncAction {
 
     // Lazy Category Loading (Phase 4)
     LoadLiveStreams(String),   // category_id
-    LoadVodStreams(String),    // category_id
     LoadSeriesStreams(String), // category_id
 }
 
@@ -195,14 +188,13 @@ pub struct App {
     pub series_episodes: Vec<crate::api::SeriesEpisode>,
     pub selected_series_episode_index: usize,
     pub series_episode_list_state: ListState,
-    pub current_series_info: Option<crate::api::SeriesInfo>,
-    pub current_vod_info: Option<crate::api::VodInfo>,
 
     // Global caches for "ALL" categories
     pub global_all_streams: Vec<Arc<Stream>>,
     pub global_streams_by_cat: std::collections::HashMap<String, Vec<Arc<Stream>>>,
     pub global_all_vod_streams: Vec<Arc<Stream>>,
     pub global_vod_streams_by_cat: std::collections::HashMap<String, Vec<Arc<Stream>>>,
+    pub(crate) movie_category_cells: Vec<(ratatui::layout::Rect, usize)>,
     pub global_all_series_streams: Vec<Arc<Stream>>,
     pub global_series_streams_by_cat: std::collections::HashMap<String, Vec<Arc<Stream>>>,
 
@@ -291,8 +283,7 @@ pub struct App {
     #[cfg(not(target_arch = "wasm32"))]
     pub frame_instant: std::time::Instant,
 
-    // EPG Enrichment
-    pub epg_cache: std::collections::HashMap<String, String>,
+    // Sports focus debounce
     pub last_focused_stream_id: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
     pub focus_timestamp: Option<std::time::Instant>,
@@ -431,7 +422,6 @@ impl App {
                 ..Default::default()
             },
 
-            epg_cache: std::collections::HashMap::new(),
             last_focused_stream_id: None,
             focus_timestamp: None,
 
@@ -483,14 +473,13 @@ impl App {
             series_episodes: vec![],
             selected_series_episode_index: 0,
             series_episode_list_state: ListState::default(),
-            current_series_info: None,
-            current_vod_info: None,
 
             // Global Caches
             global_all_streams: vec![],
             global_streams_by_cat: std::collections::HashMap::new(),
             global_all_vod_streams: vec![],
             global_vod_streams_by_cat: std::collections::HashMap::new(),
+            movie_category_cells: Vec::new(),
             global_all_series_streams: vec![],
             global_series_streams_by_cat: std::collections::HashMap::new(),
 
@@ -1434,32 +1423,6 @@ impl App {
                     self.session.state_loading = true;
                     self.session.loading_message =
                         Some("System Protocol: Uploading Category Streamset...".to_string());
-                }
-            }
-        }
-
-        if !self.vod_categories.is_empty()
-            && self.selected_vod_category_index < self.vod_categories.len()
-        {
-            let cat_id = self.vod_categories[self.selected_vod_category_index]
-                .category_id
-                .clone();
-            if cat_id == "ALL" {
-                self.all_vod_streams = self.global_all_vod_streams.clone();
-            } else if let Some(streams) = self.global_vod_streams_by_cat.get(&cat_id) {
-                self.all_vod_streams = streams.clone();
-            } else if !self.session.state_loading
-                && self.current_screen == CurrentScreen::VodStreams
-            {
-                // Trigger lazy load for VOD
-                if !self
-                    .pending_lazy_loads
-                    .iter()
-                    .any(|a| matches!(a, AsyncAction::LoadVodStreams(ref id) if id == &cat_id))
-                {
-                    self.pending_lazy_loads
-                        .push_back(AsyncAction::LoadVodStreams(cat_id));
-                    self.session.state_loading = true;
                 }
             }
         }
@@ -3154,56 +3117,6 @@ mod tests {
             "Search should find CNN from global cache"
         );
         assert_eq!(app.streams[0].name, "CNN");
-    }
-
-    #[test]
-    fn test_vod_non_all_category_queues_specific_lazy_load() {
-        let mut app = App::new();
-
-        app.current_screen = CurrentScreen::VodStreams;
-        app.active_pane = Pane::Streams;
-        app.vod_categories = vec![
-            Arc::new(Category {
-                category_id: "ALL".into(),
-                category_name: "All Movies".into(),
-                ..Default::default()
-            }),
-            Arc::new(Category {
-                category_id: "ACTION".into(),
-                category_name: "Action".into(),
-                ..Default::default()
-            }),
-        ];
-        app.selected_vod_category_index = 1;
-        app.vod_category_list_state.select(Some(1));
-
-        app.global_all_vod_streams = vec![Arc::new(Stream {
-            name: "Global Movie".to_string(),
-            search_name: "global movie".to_string(),
-            stream_id: FlexId::from_number(9001),
-            category_id: Some("DRAMA".to_string()),
-            ..Default::default()
-        })];
-        app.all_vod_streams.clear();
-        app.vod_streams.clear();
-        app.session.state_loading = false;
-
-        app.refresh_streams_from_cache();
-
-        assert!(
-            app.all_vod_streams.is_empty(),
-            "Non-ALL category should not reuse the global ALL-movies cache"
-        );
-        assert!(
-            app.session.state_loading,
-            "Refreshing a non-cached VOD category should enter loading state"
-        );
-        assert!(
-            app.pending_lazy_loads
-                .iter()
-                .any(|a| matches!(a, AsyncAction::LoadVodStreams(id) if id == "ACTION")),
-            "Refreshing a non-cached VOD category should queue a category-specific lazy load"
-        );
     }
 
     #[test]

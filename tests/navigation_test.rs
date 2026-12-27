@@ -376,6 +376,118 @@ async fn test_series_episodes_page_navigation() {
 }
 
 #[tokio::test]
+async fn test_movie_category_loading_cancel_retry_and_error() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use matrix_iptv_lib::api::{IptvClient, XtreamClient};
+    use matrix_iptv_lib::handlers::{async_actions::finish_movie_load, mouse::handle_mouse_event};
+    use ratatui::{backend::TestBackend, Terminal};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::{TcpListener, TcpStream},
+        time::{timeout, Duration},
+    };
+
+    async fn accept(listener: &TcpListener, category: &str) -> TcpStream {
+        let (stream, _) = timeout(Duration::from_secs(2), listener.accept()).await.unwrap().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(line.contains(&format!("action=get_vod_streams&category_id={category}")), "{line}");
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                return reader.into_inner();
+            }
+        }
+    }
+
+    async fn respond(mut stream: TcpStream, status: &str, body: &str) {
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    async fn finish(app: &mut App) {
+        timeout(Duration::from_secs(2), async {
+            while !finish_movie_load(app).await {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+    }
+
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut app = App::new();
+    app.config.processing_modes.clear();
+    app.config.playlist_mode = matrix_iptv_lib::config::PlaylistMode::Default;
+    app.current_screen = CurrentScreen::VodCategories;
+    app.active_pane = Pane::Categories;
+    app.category_grid_view = true;
+    app.vod_categories = vec![make_category("4", "Movies 4K"), make_category("7", "New Releases")];
+    app.all_vod_categories = app.vod_categories.clone();
+    app.session.current_client = Some(IptvClient::Xtream(XtreamClient::new(
+        format!("http://{}", provider.local_addr().unwrap()), "fixture".into(), "fixture".into(),
+    )));
+    let mut terminal = Terminal::new(TestBackend::new(120, 28)).unwrap();
+    terminal.draw(|f| {
+        matrix_iptv_lib::ui::panes::render_categories_pane(
+            f, &mut app, f.area(), ratatui::style::Color::Green,
+        );
+    }).unwrap();
+    let buffer = terminal.backend().buffer();
+    let (column, row) = (0..28).find_map(|y| {
+        (0..=108).find(|&x| {
+            (x..x + 12).map(|cell| buffer[(cell, y)].symbol()).collect::<String>()
+                .eq_ignore_ascii_case("New Releases")
+        }).map(|x| (x, y))
+    }).expect("New Releases in the rendered second card");
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    handle_mouse_event(&mut app, MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::empty(),
+    }, &tx);
+    let canceled = accept(&provider, "7").await;
+    handle_key(&mut app, make_key(KeyCode::Enter)).await;
+    assert!(timeout(Duration::from_millis(40), provider.accept()).await.is_err());
+    assert_eq!(app.current_screen, CurrentScreen::VodCategories);
+    assert!(app.session.is_loading_movies());
+    terminal.draw(|f| matrix_iptv_lib::ui::ui(f, &mut app)).unwrap();
+    let rendered = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect::<String>();
+    assert!(rendered.contains("Fetching movies from provider"));
+
+    handle_key(&mut app, make_key(KeyCode::Esc)).await;
+    assert!(!app.session.is_loading_movies());
+    handle_key(&mut app, make_key(KeyCode::Enter)).await;
+    let retry = accept(&provider, "7").await;
+    drop(canceled);
+    respond(retry, "200 OK", r#"[{"stream_id":1,"name":"Fixture Premiere","category_id":"7"}]"#).await;
+    finish(&mut app).await;
+    assert_eq!(app.current_screen, CurrentScreen::VodStreams);
+    assert_eq!(app.vod_streams[0].name, "Fixture Premiere");
+    assert!(app.login_error.is_none());
+
+    handle_key(&mut app, make_key(KeyCode::Esc)).await;
+    handle_key(&mut app, make_key(KeyCode::Enter)).await;
+    assert_eq!(app.current_screen, CurrentScreen::VodStreams);
+    assert_eq!(app.vod_streams[0].name, "Fixture Premiere");
+    assert!(timeout(Duration::from_millis(40), provider.accept()).await.is_err());
+
+    handle_key(&mut app, make_key(KeyCode::Esc)).await;
+    handle_key(&mut app, make_key(KeyCode::Home)).await;
+    handle_key(&mut app, make_key(KeyCode::Enter)).await;
+    let failure = accept(&provider, "4").await;
+    respond(failure, "503 Service Unavailable", "[]").await;
+    finish(&mut app).await;
+    assert_eq!(app.current_screen, CurrentScreen::VodCategories);
+    let error = app.login_error.as_deref().unwrap();
+    assert!(error.contains("Movies 4K") && error.contains("HTTP 503"), "{error}");
+}
+
+#[tokio::test]
 async fn test_pagedown_does_not_wrap() {
     let mut app = App::new();
     setup_live_screen(&mut app, 100);

@@ -507,36 +507,18 @@ pub fn render_play_details_popup(f: &mut Frame, app: &App, area: Rect) {
         }
     }
 
-    if let Some(vod_info) = &app.current_vod_info {
-        if let Some(info) = &vod_info.info {
-            if let Some(map) = info.as_object() {
-                if !metadata_found {
-                    add_metadata_lines(&mut details, map);
-                    metadata_found = true;
-                }
-            }
-        }
-    } else if let Some(series_info) = &app.current_series_info {
-        if let Some(info) = &series_info.info {
-            if let Some(map) = info.as_object() {
-                if !metadata_found {
-                    add_metadata_lines(&mut details, map);
-                    metadata_found = true;
-                } else if !details
-                    .iter()
-                    .any(|l| l.spans.iter().any(|s| s.content.contains("cast")))
-                {
-                    if let Some(cast) = map
-                        .get("cast")
-                        .and_then(|v| v.as_str())
-                        .or_else(|| map.get("actors").and_then(|v| v.as_str()))
-                    {
-                        details.push(Line::from(vec![
-                            Span::styled("cast     ", Style::default().fg(TEXT_SECONDARY)),
-                            Span::styled(cast, Style::default().fg(MATRIX_GREEN)),
-                        ]));
-                    }
-                }
+    if let Some(map) = crate::handlers::focus::playback_metadata(app).and_then(|value| value.as_object()) {
+        if !metadata_found {
+            add_metadata_lines(&mut details, map);
+            metadata_found = true;
+        } else if !details.iter().any(|line| line.spans.iter().any(|span| span.content.contains("cast"))) {
+            if let Some(cast) = map.get("cast").and_then(|value| value.as_str())
+                .or_else(|| map.get("actors").and_then(|value| value.as_str()))
+            {
+                details.push(Line::from(vec![
+                    Span::styled("cast     ", Style::default().fg(TEXT_SECONDARY)),
+                    Span::styled(cast, Style::default().fg(MATRIX_GREEN)),
+                ]));
             }
         }
     }

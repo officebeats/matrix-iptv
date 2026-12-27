@@ -163,7 +163,9 @@ pub fn ui(f: &mut Frame, app: &mut App) {
         popups::render_cast_picker_popup(f, app, area);
     }
 
-    if let Some(error) = &app.login_error {
+    if app.session.is_loading_movies() || app.session.state_loading {
+        loading::render(f, app, area);
+    } else if let Some(error) = &app.login_error {
         if app.current_screen != CurrentScreen::Login {
             popups::render_error_popup(f, area, error);
         }

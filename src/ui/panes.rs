@@ -207,6 +207,7 @@ pub fn render_categories_pane(f: &mut Frame, app: &mut App, area: Rect, border_c
     // half-page jumps from it. It was only ever set in tests, so page keys
     // moved exactly 1 row in production.
     app.area_categories = area;
+    app.movie_category_cells.clear();
     if app.category_grid_view {
         render_categories_grid(f, app, area, border_color);
     } else {
@@ -245,6 +246,8 @@ fn render_categories_grid(f: &mut Frame, app: &mut App, area: Rect, border_color
     let min_cell_width = (max_name_len as u16 + 10).max(14);
     let cols = ((inner_area.width / min_cell_width) as usize).clamp(1, 8);
     app.grid_cols = cols; // UPDATE BEFORE BORROWING categories_ref
+    let mut movie_cells = (app.current_screen == CurrentScreen::VodCategories)
+        .then(|| std::mem::take(&mut app.movie_category_cells));
 
     let (categories_ref, selected, _) = get_category_data(app);
 
@@ -275,6 +278,9 @@ fn render_categories_grid(f: &mut Frame, app: &mut App, area: Rect, border_color
                 break;
             }
 
+            if let Some(cells) = &mut movie_cells {
+                cells.push((*cell_area, idx));
+            }
             let category = &categories_ref[idx];
             let is_selected = idx == selected;
 
@@ -323,6 +329,9 @@ fn render_categories_grid(f: &mut Frame, app: &mut App, area: Rect, border_color
             f.render_widget(content, *cell_area);
         }
     }
+    if let Some(cells) = movie_cells {
+        app.movie_category_cells = cells;
+    }
 }
 
 fn render_categories_list(f: &mut Frame, app: &mut App, area: Rect, border_color: Color) {
@@ -336,10 +345,15 @@ fn render_categories_list(f: &mut Frame, app: &mut App, area: Rect, border_color
     let cols = (inner_area.width / min_col_width).max(1) as usize;
 
     app.grid_cols = cols; // UPDATE BEFORE BORROWING categories_ref
+    let mut movie_cells = (app.current_screen == CurrentScreen::VodCategories)
+        .then(|| std::mem::take(&mut app.movie_category_cells));
 
     let (categories_ref, selected, list_state_ref) = get_category_data(app);
     let total = categories_ref.len();
     if total == 0 {
+        if let Some(cells) = movie_cells {
+            app.movie_category_cells = cells;
+        }
         return;
     }
 
@@ -371,6 +385,11 @@ fn render_categories_list(f: &mut Frame, app: &mut App, area: Rect, border_color
         crate::ui::utils::visible_window(selected_row, rows, inner_area.height as usize);
 
     let mut list_items = Vec::new();
+    let columns = movie_cells.as_ref().map(|_| {
+        Layout::horizontal(constraints.iter().copied())
+            .flex(ratatui::layout::Flex::Legacy)
+            .split(inner_area)
+    });
 
     for r in start_row..end_row {
         let mut cells = Vec::new();
@@ -384,6 +403,13 @@ fn render_categories_list(f: &mut Frame, app: &mut App, area: Rect, border_color
                     base_idx += if i < full_cols { rows } else { rows - 1 };
                 }
                 let abs_idx = base_idx + r;
+                if let (Some(hits), Some(columns)) = (&mut movie_cells, &columns) {
+                    let column = columns[c * 2];
+                    hits.push((
+                        Rect::new(column.x, inner_area.y + (r - start_row) as u16, column.width, 1),
+                        abs_idx,
+                    ));
+                }
                 let cat = &categories_ref[abs_idx];
 
                 let is_selected = abs_idx == selected;
@@ -437,6 +463,9 @@ fn render_categories_list(f: &mut Frame, app: &mut App, area: Rect, border_color
     // Convert selected row index to a relative selection for TableState
     let mut state = *list_state_ref;
     state.select(Some(selected_row - start_row));
+    if let Some(cells) = movie_cells {
+        app.movie_category_cells = cells;
+    }
 
     // Update the app's state for the specific screen
     match app.current_screen {
@@ -791,7 +820,7 @@ pub fn render_streams_pane(f: &mut Frame, app: &mut App, area: Rect, border_colo
             }
 
             // 9. EPG / sports "Now Playing" column
-            let s_id_str = crate::api::get_id_str(&s.stream_id);
+            let epg_title = app.session.focused.epg.get(&s.stream_id);
             let sports_now_playing_context =
                 is_current_live_category_sports(app) || parsed.sports_event.is_some();
             let epg_cell = if sports_now_playing_context {
@@ -802,7 +831,7 @@ pub fn render_streams_pane(f: &mut Frame, app: &mut App, area: Rect, border_colo
                         format!("Starts {}", format_relative_time(st, &user_tz)),
                         Style::default().fg(Color::Rgb(255, 200, 80)),
                     ))
-                } else if let Some(epg_title) = app.epg_cache.get(&s_id_str) {
+                } else if let Some(epg_title) = epg_title {
                     if !epg_title.is_empty() {
                         Cell::from(Span::styled(
                             epg_title.clone(),
@@ -814,7 +843,7 @@ pub fn render_streams_pane(f: &mut Frame, app: &mut App, area: Rect, border_colo
                 } else {
                     Cell::from("")
                 }
-            } else if let Some(epg_title) = app.epg_cache.get(&s_id_str) {
+            } else if let Some(epg_title) = epg_title {
                 if !epg_title.is_empty() {
                     Cell::from(Span::styled(
                         epg_title.clone(),
@@ -933,7 +962,6 @@ pub fn render_global_search_pane(f: &mut Frame, app: &mut App, area: Rect) {
         .skip(start)
         .take(end - start)
         .map(|(idx, s)| {
-            let s_id = crate::api::get_id_str(&s.stream_id);
             let display_name = &s.name;
 
             let parsed_owned;
@@ -1042,12 +1070,11 @@ pub fn render_global_search_pane(f: &mut Frame, app: &mut App, area: Rect) {
             }
 
             // Network Health
-            let health = app
-                .sports
-                .stream_health_cache
-                .get(&s_id)
-                .copied()
-                .or(s.latency_ms);
+            let health = if matches!(s.stream_type.as_str(), "movie" | "series") {
+                None
+            } else {
+                app.session.focused.health.get(&s.stream_id).copied()
+            };
             let health_span = latency_to_bars(health);
 
             if let Some(account) = &s.account_name {
@@ -1454,19 +1481,14 @@ pub fn render_channel_detail_panel(f: &mut Frame, app: &mut App, area: Rect, bor
     }
 
     // EPG Now Playing (own row)
-    let s_id_for_epg = crate::api::get_id_str(&s.stream_id);
-    let now_playing = app
-        .epg_cache
-        .get(&s_id_for_epg)
-        .cloned()
-        .filter(|s| !s.is_empty() && s.to_lowercase() != "null");
+    let now_playing = app.session.focused.epg.get(&s.stream_id);
 
     if let Some(np) = now_playing {
         let epg_trunc = if np.chars().count() > w.saturating_sub(1) {
             let sc: String = np.chars().take(w.saturating_sub(2)).collect();
             format!("{}…", sc)
         } else {
-            np
+            np.clone()
         };
 
         lines.push(Line::from(Span::styled(
@@ -1478,7 +1500,7 @@ pub fn render_channel_detail_panel(f: &mut Frame, app: &mut App, area: Rect, bor
     }
 
     // Stream ID (own row)
-    let sid = s_id_for_epg.clone();
+    let sid = crate::api::get_id_str(&s.stream_id);
     if !sid.is_empty() && sid.to_lowercase() != "null" {
         lines.push(Line::from(vec![Span::styled(
             "Stream ID",
@@ -1561,11 +1583,11 @@ pub fn render_channel_detail_panel(f: &mut Frame, app: &mut App, area: Rect, bor
     // Network Health & Protocol
     lines.push(Line::from(Span::styled("─".repeat(w), dim_style)));
     lines.push(Line::from(Span::styled("Stream Health & Latency", Style::default().fg(label_color))));
-    let lat_str = match s.latency_ms {
+    let lat_str = match app.session.focused.health.get(&s.stream_id).copied() {
         Some(lat) if lat < 200 => format!("▰▰▰ Ultra Fast ({}ms)", lat),
         Some(lat) if lat < 600 => format!("▰▰░ Fast ({}ms)", lat),
         Some(lat) => format!("▰░░ Standard ({}ms)", lat),
-        None => "▰▰▰ Direct HLS/TS (Healthy)".to_string(),
+        None => "Latency not measured".to_string(),
     };
     lines.push(Line::from(Span::styled(lat_str, Style::default().fg(MATRIX_GREEN).add_modifier(Modifier::BOLD))));
 

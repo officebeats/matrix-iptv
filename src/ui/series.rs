@@ -1,10 +1,9 @@
 use crate::app::{App, Pane};
 use crate::parser::parse_stream;
 use crate::ui::colors::{DARK_GREEN, MATRIX_GREEN, SOFT_GREEN, TEXT_DIM, TEXT_PRIMARY, TEXT_SECONDARY};
-use crate::ui::common::stylize_channel_name;
 use crate::ui::utils::visible_window;
 use ratatui::{
-    layout::{Constraint, Rect},
+    layout::{Alignment, Constraint, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Cell, List, ListItem, Paragraph, Row, Table, TableState},
@@ -186,6 +185,19 @@ fn render_series_episodes_pane(f: &mut Frame, app: &mut App, area: Rect) {
     let border_color = if is_active { SOFT_GREEN } else { DARK_GREEN };
     let inner_area =
         crate::ui::common::render_matrix_box_active(f, area, title, border_color, is_active);
+
+    if app.series_episodes.is_empty() {
+        let status = if let Some(elapsed) = app.session.focused.episode_load_elapsed() {
+            format!("Loading episodes from provider · {} elapsed", super::loading::format_duration(elapsed.as_secs()))
+        } else {
+            "No episodes available".to_string()
+        };
+        f.render_widget(
+            Paragraph::new(status).alignment(Alignment::Center).style(Style::default().fg(TEXT_DIM)),
+            inner_area,
+        );
+        return;
+    }
 
     let list = List::new(items)
         .highlight_style(crate::ui::common::select_list_theme().0)

@@ -971,12 +971,14 @@ pub fn parse_category(name: &str) -> ParsedCategory {
 
     // Clean control chars and 'u ' prefix early
     let mut display_name = name.replace(|c: char| c.is_control(), "");
-    let re_u = Regex::new(r"(?i)^[\W_]*u\s+").unwrap();
-    display_name = re_u.replace(&display_name, "").trim().to_string();
+    static CATEGORY_U_PREFIX: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?i)^[\W_]*u\s+").unwrap());
+    display_name = CATEGORY_U_PREFIX.replace(&display_name, "").trim().to_string();
 
     // Generic Country/Sports Prefix Detection (e.g. "US |", "NBA:", "UK-", "NBA PASS", "S |", "4K|")
-    let re_prefix = Regex::new(r"(?i)^([A-Z0-9]{1,5})(?:\s*[|:-]\s*|\s+)").unwrap();
-    if let Some(caps) = re_prefix.captures(&display_name.to_uppercase()) {
+    static CATEGORY_PREFIX: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?i)^([A-Z0-9]{1,5})(?:\s*[|:-]\s*|\s+)").unwrap());
+    if let Some(caps) = CATEGORY_PREFIX.captures(&display_name.to_uppercase()) {
         let code = caps.get(1).unwrap().as_str();
         let allowed = [
             "S", "US", "USA", "AM", "UK", "GB", "CA", "EU", "FR", "DE", "ES", "IT", "VIP", "NBA",
@@ -1197,11 +1199,12 @@ pub fn parse_stream(name: &str, provider_tz: Option<&str>) -> ParsedStream {
 
     // Capture leading channel numbers (e.g. "01:", "15-", "03 ")
     // STRICT MODE: If colon is used, it MUST be followed by space to distinguish from timestamps (8:20PM)
-    let re_chan = Regex::new(r"^\s*([0-9]+)(?:\s*:\s+|\s*[\-|]\s*|\s+)").unwrap();
-    if let Some(caps) = re_chan.captures(&display_name) {
+    static CHANNEL_PREFIX: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"^\s*([0-9]+)(?:\s*:\s+|\s*[\-|]\s*|\s+)").unwrap());
+    if let Some(caps) = CHANNEL_PREFIX.captures(&display_name) {
         channel_prefix = Some(caps.get(1).unwrap().as_str().trim().to_string());
         // Remove the channel prefix from display_name to avoid duplicate display
-        display_name = re_chan.replace(&display_name, "").to_string();
+        display_name = CHANNEL_PREFIX.replace(&display_name, "").into_owned();
     }
 
     // Check for "u " prefix (specific to Mega OTT and others)
@@ -1234,9 +1237,9 @@ pub fn parse_stream(name: &str, provider_tz: Option<&str>) -> ParsedStream {
 
     // Second pass: Check for channel numbers again after prefix cleaning (e.g. "UFC | 05")
     if channel_prefix.is_none() {
-        if let Some(caps) = re_chan.captures(&display_name) {
+        if let Some(caps) = CHANNEL_PREFIX.captures(&display_name) {
             channel_prefix = Some(caps.get(1).unwrap().as_str().trim().to_string());
-            display_name = re_chan.replace(&display_name, "").to_string();
+            display_name = CHANNEL_PREFIX.replace(&display_name, "").into_owned();
         }
     }
 
@@ -1482,9 +1485,10 @@ pub fn parse_stream(name: &str, provider_tz: Option<&str>) -> ParsedStream {
     // Fallback: LOOSE TIME PARSING (e.g. "8PM", "12/27 8PM") - When colon is missing
     // We try this if strict TIME_REGEX failed
     if start_time.is_none() && (is_live_event || upper.contains("SPORT") || upper.contains("VS")) {
-        let re_loose =
-            Regex::new(r"(?i)(?:(\d{1,2})[/.[:punct:]](\d{1,2})\s+)?(\d{1,2})\s*(am|pm)").unwrap();
-        if let Some(caps) = re_loose.captures(&display_name) {
+        static LOOSE_TIME: Lazy<Regex> = Lazy::new(|| {
+            Regex::new(r"(?i)(?:(\d{1,2})[/.[:punct:]](\d{1,2})\s+)?(\d{1,2})\s*(am|pm)").unwrap()
+        });
+        if let Some(caps) = LOOSE_TIME.captures(&display_name) {
             let now = Utc::now();
             let current_year = now.year();
 
@@ -1567,7 +1571,7 @@ pub fn parse_stream(name: &str, provider_tz: Option<&str>) -> ParsedStream {
     }
 
     // Clean up display name
-    let mut clean_display = display_name
+    let clean_display = display_name
         .replace("ᴴᴰ", "")
         .replace("ᵁᴴᴰ", "")
         .replace("³⁸⁴⁰ᴾ", "")
@@ -1587,29 +1591,24 @@ pub fn parse_stream(name: &str, provider_tz: Option<&str>) -> ParsedStream {
         .replace("[MULTI]", "")
         .replace("[]", "")
         .replace("()", "")
-        .replace("  ", " ") // Quick double space fix
-        .trim()
-        .to_string();
+        .replace("  ", " "); // Quick double space fix
 
     // Aggressively strip date/time artifacts from name (e.g. "12/27", "8PM", "30PM")
     // We rely on the app's standardized timedisplay [Tomorrow 09:30 AM] instead.
     // Explicitly check for start of string (^ pattern) to catch "30PM Texans"
-    let re_time_junk = Regex::new(r"(?i)(?:\b\d{1,2}/\d{1,2}(?:/\d{2,4})?\b|(?:\b|^)\d{1,2}:\d{2}(?:\s*[AP]M)?\b|(?:\b|^)\d{1,2}\s*[AP]M\b)").unwrap();
-    clean_display = re_time_junk.replace_all(&clean_display, "").to_string();
+    static TIME_JUNK: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)(?:\b\d{1,2}/\d{1,2}(?:/\d{2,4})?\b|(?:\b|^)\d{1,2}:\d{2}(?:\s*[AP]M)?\b|(?:\b|^)\d{1,2}\s*[AP]M\b)").unwrap()
+    });
 
     // Strip UK/International date artifacts: // UK Sun 18 Jan
-    let re_uk_artifact = Regex::new(r"(?i)\s*//\s*UK\s+\w+\s+\d+\s+\w+\b").unwrap();
-    clean_display = re_uk_artifact.replace_all(&clean_display, "").to_string();
-
-    // Cleanup whitespace left gaps
-    let re_spaces = Regex::new(r"\s+").unwrap();
-    clean_display = re_spaces
-        .replace_all(&clean_display, " ")
-        .trim()
-        .to_string();
-
-    if !clean_display.is_empty() {
-        display_name = clean_display;
+    static UK_DATE_ARTIFACT: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?i)\s*//\s*UK\s+\w+\s+\d+\s+\w+\b").unwrap());
+    let without_time = TIME_JUNK.replace_all(clean_display.trim(), "");
+    let without_dates = UK_DATE_ARTIFACT.replace_all(&without_time, "");
+    let normalized = CLEAN_MULTI_SPACE.replace_all(&without_dates, " ");
+    let normalized = normalized.trim();
+    if !normalized.is_empty() {
+        display_name = normalized.to_owned();
     }
 
     // --- SPORTS EVENT PARSING ---
@@ -1682,8 +1681,9 @@ pub fn parse_stream(name: &str, provider_tz: Option<&str>) -> ParsedStream {
 
     // Final attempt to capture leading channel numbers if not already found
     if channel_prefix.is_none() {
-        let re_chan_final = Regex::new(r"^\s*(\d+)[\s:|x-]*").unwrap();
-        if let Some(caps) = re_chan_final.captures(&display_name) {
+        static CHANNEL_PREFIX_FALLBACK: Lazy<Regex> =
+            Lazy::new(|| Regex::new(r"^\s*(\d+)[\s:|x-]*").unwrap());
+        if let Some(caps) = CHANNEL_PREFIX_FALLBACK.captures(&display_name) {
             let num = caps.get(1).unwrap().as_str();
             channel_prefix = Some(num.to_string());
             // Optionally clean it from display name if it's there

@@ -277,6 +277,9 @@ async fn run_app<B: ratatui::backend::Backend>(
             }
         }
 
+        dirty |= handlers::async_actions::finish_movie_load(app).await;
+        dirty |= handlers::focus::update(app, || player.is_running()).await;
+        app.session.update_loading_clock();
         if dirty {
             terminal
                 .draw(|f| ui::ui(f, app))
@@ -307,203 +310,8 @@ async fn run_app<B: ratatui::backend::Backend>(
             handlers::async_actions::handle_async_action(app, action, &tx).await;
         }
 
-        if app.session.state_loading || app.show_matrix_rain {
+        if app.session.state_loading || app.session.is_loading_movies() || app.show_matrix_rain {
             app.session.loading_tick = app.session.loading_tick.wrapping_add(1);
-        }
-
-        // 1.5 Focused-only EPG fetch. The old batch prefetched up to 40
-        // streams per scroll stop — on a max_connections=1 provider that is
-        // spam. Now: 1 request, only after the selection settles 400ms,
-        // cached (including empty results) so revisits cost nothing.
-        if app.current_screen == CurrentScreen::Streams
-            && app.active_pane == Pane::Streams
-            && !app.streams.is_empty()
-        {
-            let focused_id = get_id_str(&app.streams[app.selected_stream_index].stream_id);
-            if app.last_focused_stream_id.as_ref() != Some(&focused_id) {
-                app.last_focused_stream_id = Some(focused_id.clone());
-                app.focus_timestamp = Some(std::time::Instant::now());
-            } else if let Some(ts) = app.focus_timestamp {
-                if ts.elapsed().as_millis() >= 400 {
-                    app.focus_timestamp = None;
-                    if !app.epg_cache.contains_key(&focused_id) {
-                        if let Some(client) = &app.session.current_client {
-                            let client = client.clone();
-                            let tx = tx.clone();
-                            let fid = focused_id.clone();
-                            tokio::spawn(async move {
-                                let title = match client.get_short_epg(&fid).await {
-                                    Ok(epg) => epg
-                                        .epg_listings
-                                        .first()
-                                        .map(|l| l.title.clone())
-                                        .unwrap_or_default(),
-                                    Err(_) => String::new(),
-                                };
-                                // Empty string = cached "no EPG", never refetched.
-                                let _ = tx.send(AsyncAction::EpgLoaded(fid, title)).await;
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        // 1.6 Debounced Stream Health Check
-        if (app.current_screen == CurrentScreen::Streams
-            && app.active_pane == Pane::Streams
-            && !app.streams.is_empty())
-            || (app.current_screen == CurrentScreen::GlobalSearch
-                && !app.global_search_results.is_empty())
-        {
-            let focused_stream = if app.current_screen == CurrentScreen::GlobalSearch {
-                app.global_search_results.get(app.selected_stream_index)
-            } else {
-                app.streams.get(app.selected_stream_index)
-            };
-
-            if let Some(stream) = focused_stream {
-                let focused_id = get_id_str(&stream.stream_id);
-                // Provider politeness: never probe a stream URL while mpv is
-                // playing (a 1-connection account would see this as a second
-                // stream), and never re-probe a stream we already measured.
-                let already_measured = stream.latency_ms.is_some()
-                    || app
-                        .sports
-                        .stream_health_cache
-                        .contains_key(&focused_id);
-                if !already_measured && !player.is_running() {
-                    if let Some(client) = &app.session.current_client {
-                        let client = client.clone();
-                        let tx = tx.clone();
-                        let fid = focused_id.clone();
-                        let ext = stream.container_extension.as_deref().unwrap_or("ts");
-                        let url = client.get_stream_url(&fid, ext);
-
-                        // We use a small delay to avoid spamming while scrolling
-                        if app.focus_timestamp.is_none() {
-                            app.focus_timestamp = Some(std::time::Instant::now());
-                        } else if app.focus_timestamp.unwrap().elapsed().as_millis() >= 1500 {
-                            app.focus_timestamp = None; // Reset
-                            tokio::spawn(async move {
-                                let start = std::time::Instant::now();
-                                // UA is mandatory: some providers (e.g. Mega)
-                                // reset connections from UA-less clients, which
-                                // used to fake a 5000ms latency reading.
-                                let req_client = reqwest::Client::builder()
-                                    .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-                                    .timeout(std::time::Duration::from_secs(3))
-                                    .build()
-                                    .unwrap_or_default();
-
-                                if let Ok(resp) = req_client.head(&url).send().await {
-                                    if resp.status().is_success() {
-                                        let latency = start.elapsed().as_millis() as u64;
-                                        let _ = tx
-                                            .send(AsyncAction::StreamHealthLoaded(fid, latency))
-                                            .await;
-                                    } else {
-                                        let _ = tx
-                                            .send(AsyncAction::StreamHealthLoaded(fid, 2000))
-                                            .await;
-                                    }
-                                } else {
-                                    let _ =
-                                        tx.send(AsyncAction::StreamHealthLoaded(fid, 5000)).await;
-                                }
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        // 1.7 Debounced VOD Info Fetching
-        if app.current_screen == CurrentScreen::VodStreams
-            && app.active_pane == Pane::Streams
-            && !app.vod_streams.is_empty()
-        {
-            let focused_id = get_id_str(&app.vod_streams[app.selected_vod_stream_index].stream_id);
-            if app.last_focused_stream_id.as_ref() != Some(&focused_id) {
-                app.last_focused_stream_id = Some(focused_id.clone());
-                app.focus_timestamp = Some(std::time::Instant::now());
-            } else if let Some(ts) = app.focus_timestamp {
-                if ts.elapsed().as_millis() >= 500 {
-                    app.focus_timestamp = None;
-                    if let Some(client) = &app.session.current_client {
-                        let client = client.clone();
-                        let tx = tx.clone();
-                        let fid = focused_id.clone();
-                        tokio::spawn(async move {
-                            if let Ok(info) = client.get_vod_info(&fid).await {
-                                let _ = tx.send(AsyncAction::VodInfoLoaded(fid, info)).await;
-                            }
-                        });
-                    }
-                }
-            }
-        }
-
-        // 1.7.5 Debounced Series Info Fetching
-        if app.current_screen == CurrentScreen::SeriesStreams
-            && app.active_pane == Pane::Streams
-            && !app.series_streams.is_empty()
-        {
-            let focused_id =
-                get_id_str(&app.series_streams[app.selected_series_stream_index].stream_id);
-            if app.last_focused_stream_id.as_ref() != Some(&focused_id) {
-                app.last_focused_stream_id = Some(focused_id.clone());
-                app.focus_timestamp = Some(std::time::Instant::now());
-            } else if let Some(ts) = app.focus_timestamp {
-                if ts.elapsed().as_millis() >= 500 {
-                    app.focus_timestamp = None;
-                    if let Some(client) = &app.session.current_client {
-                        let client = client.clone();
-                        let tx = tx.clone();
-                        let fid = focused_id.clone();
-                        tokio::spawn(async move {
-                            if let Ok(info) = client.get_series_info(&fid).await {
-                                let _ = tx.send(AsyncAction::SeriesInfoLoaded(fid, info)).await;
-                            }
-                        });
-                    }
-                }
-            }
-        }
-
-        // 1.8 Debounced Info Fetching for Global Search
-        if app.current_screen == CurrentScreen::GlobalSearch
-            && !app.global_search_results.is_empty()
-        {
-            let stream = &app.global_search_results[app.selected_stream_index];
-            if stream.stream_type == "movie" || stream.stream_type == "series" {
-                let focused_id = get_id_str(&stream.stream_id);
-                if app.last_focused_stream_id.as_ref() != Some(&focused_id) {
-                    app.last_focused_stream_id = Some(focused_id.clone());
-                    app.focus_timestamp = Some(std::time::Instant::now());
-                } else if let Some(ts) = app.focus_timestamp {
-                    if ts.elapsed().as_millis() >= 500 {
-                        app.focus_timestamp = None;
-                        if let Some(client) = &app.session.current_client {
-                            let client = client.clone();
-                            let tx = tx.clone();
-                            let fid = focused_id.clone();
-                            let is_series = stream.stream_type == "series";
-                            tokio::spawn(async move {
-                                if is_series {
-                                    if let Ok(info) = client.get_series_info(&fid).await {
-                                        let _ = tx
-                                            .send(AsyncAction::SeriesInfoLoaded(fid, info))
-                                            .await;
-                                    }
-                                } else if let Ok(info) = client.get_vod_info(&fid).await {
-                                    let _ = tx.send(AsyncAction::VodInfoLoaded(fid, info)).await;
-                                }
-                            });
-                        }
-                    }
-                }
-            }
         }
 
         // 1.10 Debounced Sports Info Fetching (Matches list)
@@ -663,21 +471,14 @@ async fn run_app<B: ratatui::backend::Backend>(
         }
 
         // 2. Block on input with a wake timeout sized to pending work.
-        // Loading/rain animate at ~30fps; everything else gets a 10fps
-        // AMBIENT tick: the matrix edge border is wall-clock animated and
-        // the LIVE blink runs off loading_tick, so a fully parked loop
-        // froze both until the mouse moved. Input still wakes instantly.
-        let animating = app.session.state_loading || app.show_matrix_rain;
-        let debounce_pending = app.focus_timestamp.is_some()
-            || app.is_navigating_categories
-            || app.needs_stream_refresh;
-        let player_active = app.player_status.is_some();
-        let wake = if animating {
+        // The movie spinner uses the existing 10Hz ambient tick: a slow
+        // provider does not need full terminal redraws at 30Hz.
+        let wake = if (app.session.state_loading || app.show_matrix_rain)
+            && !app.session.is_loading_movies()
+        {
             Duration::from_millis(33)
-        } else if debounce_pending || player_active {
-            Duration::from_millis(100)
         } else {
-            Duration::from_millis(100) // ambient animation cadence
+            Duration::from_millis(100)
         };
         if event::poll(wake)? {
             dirty = true;

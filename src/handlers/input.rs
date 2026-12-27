@@ -68,6 +68,15 @@ pub async fn handle_key_event(
         return Ok(InputResult::Continue);
     }
 
+    if app.session.is_loading_movies() {
+        if key.code == KeyCode::Esc
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            app.session.movie_load = None;
+        }
+        return Ok(InputResult::Continue);
+    }
+
     // Global Search Triggers - Checked at the absolute start for maximum reliability
     // Supports: Ctrl+Space, Alt+Space, Ctrl+F, Ctrl+P, F3
     let is_ctrl_space = (key.code == KeyCode::Char(' ')
@@ -1757,90 +1766,8 @@ pub async fn handle_key_event(
                         }
                     }
                     KeyCode::Enter => {
-                        if !app.vod_categories.is_empty() {
-                            let idx = app.selected_vod_category_index;
-                            let cat_id = app.vod_categories[idx].category_id.clone();
-
-                            app.select_vod_category(idx);
-                            app.current_screen = CurrentScreen::VodStreams;
-                            app.active_pane = Pane::Streams;
-
-                            if cat_id == "ALL" && !app.global_all_vod_streams.is_empty() {
-                                app.all_vod_streams = app.global_all_vod_streams.clone();
-                                app.vod_streams = app.global_all_vod_streams.clone();
-                                app.selected_vod_stream_index = 0;
-                                app.vod_stream_list_state.select(Some(0));
-                                app.update_search();
-                            } else if let Some(streams) = app.global_vod_streams_by_cat.get(&cat_id)
-                            {
-                                app.all_vod_streams = streams.clone();
-                                app.vod_streams = streams.clone();
-                                app.selected_vod_stream_index = 0;
-                                app.vod_stream_list_state.select(Some(0));
-                                app.update_search();
-                            } else if let Some(client) = &app.session.current_client {
-                                let client = client.clone();
-                                let tx = tx.clone();
-                                let pms = app.config.processing_modes.clone();
-                                let favs = app.config.favorites.vod_streams.clone();
-                                let account_name = account_name.clone();
-                                app.session.state_loading = true;
-                                app.session.loading_message = Some("Loading movies...".to_string());
-                                app.vod_streams.clear();
-                                app.all_vod_streams.clear();
-                                app.selected_vod_stream_index = 0;
-                                app.vod_stream_list_state.select(None);
-                                tokio::spawn(async move {
-                                    if cat_id == "ALL" {
-                                        match client.get_vod_streams_all().await {
-                                            Ok(mut streams) => {
-                                                preprocessing::preprocess_streams(
-                                                    &mut streams,
-                                                    &favs,
-                                                    &pms,
-                                                    false,
-                                                    &account_name,
-                                                    None,
-                                                );
-                                                let _ = tx
-                                                    .send(AsyncAction::VodStreamsLoaded(
-                                                        streams, cat_id,
-                                                    ))
-                                                    .await;
-                                            }
-                                            Err(e) => {
-                                                let _ = tx
-                                                    .send(AsyncAction::Error(e.to_string()))
-                                                    .await;
-                                            }
-                                        }
-                                    } else {
-                                        match client.get_vod_streams(&cat_id).await {
-                                            Ok(mut streams) => {
-                                                preprocessing::preprocess_streams(
-                                                    &mut streams,
-                                                    &favs,
-                                                    &pms,
-                                                    false,
-                                                    &account_name,
-                                                    None,
-                                                );
-                                                let _ = tx
-                                                    .send(AsyncAction::VodStreamsLoaded(
-                                                        streams, cat_id,
-                                                    ))
-                                                    .await;
-                                            }
-                                            Err(e) => {
-                                                let _ = tx
-                                                    .send(AsyncAction::Error(e.to_string()))
-                                                    .await;
-                                            }
-                                        }
-                                    }
-                                });
-                            }
-                        }
+                        let index = app.selected_vod_category_index;
+                        super::async_actions::open_movie_category(app, index);
                     }
                     _ => {}
                 }
@@ -2385,30 +2312,7 @@ pub async fn handle_key_event(
                         }
                         Pane::Streams => {
                             if !app.series_streams.is_empty() {
-                                let stream = &app.series_streams[app.selected_series_stream_index];
-                                if let Some(client) = &app.session.current_client {
-                                    let id = get_id_str(&stream.stream_id);
-                                    app.session.state_loading = true;
-                                    app.session.loading_message =
-                                        Some("Loading episodes...".to_string());
-                                    app.active_pane = Pane::Episodes;
-                                    let tx = tx.clone();
-                                    let client = client.clone();
-                                    tokio::spawn(async move {
-                                        match client.get_series_info(&id).await {
-                                            Ok(info) => {
-                                                let _ = tx
-                                                    .send(AsyncAction::SeriesInfoLoaded(id, info))
-                                                    .await;
-                                            }
-                                            Err(e) => {
-                                                let _ = tx
-                                                    .send(AsyncAction::Error(e.to_string()))
-                                                    .await;
-                                            }
-                                        }
-                                    });
-                                }
+                                super::focus::open_episodes(app);
                             }
                         }
                         Pane::Episodes => {
@@ -2477,30 +2381,7 @@ pub async fn handle_key_event(
                         }
                         Pane::Streams => {
                             if !app.series_streams.is_empty() {
-                                let stream = &app.series_streams[app.selected_series_stream_index];
-                                if let Some(client) = &app.session.current_client {
-                                    let id = get_id_str(&stream.stream_id);
-                                    app.session.state_loading = true;
-                                    app.session.loading_message =
-                                        Some("Loading episodes...".to_string());
-                                    app.active_pane = Pane::Episodes;
-                                    let tx = tx.clone();
-                                    let client = client.clone();
-                                    tokio::spawn(async move {
-                                        match client.get_series_info(&id).await {
-                                            Ok(info) => {
-                                                let _ = tx
-                                                    .send(AsyncAction::SeriesInfoLoaded(id, info))
-                                                    .await;
-                                            }
-                                            Err(e) => {
-                                                let _ = tx
-                                                    .send(AsyncAction::Error(e.to_string()))
-                                                    .await;
-                                            }
-                                        }
-                                    });
-                                }
+                                super::focus::open_episodes(app);
                             }
                         }
                         Pane::Episodes => {

@@ -1,5 +1,13 @@
 # IPTV App Changes Summary
 
+## v4.3.20
+
+- The focused live channel’s program information refreshes at the program boundary or after one minute; missing data and network errors get short retry delays instead of being cached for the session. Health checks never run during playback.
+- Recently opened movie categories reopen instantly for up to five minutes. Focused movie and search details are reused for up to two minutes, then refreshed; opening a series fetches its current episode list without scanning the library.
+
+- Foreground loads show the current stage and elapsed time, plus a progress bar when the app knows how much work is left. Movie category loads can be canceled with Esc, and a failed load leaves the category list ready to retry.
+- Movie catalogs take less CPU to organize: each load processes titles once and reuses compiled title patterns.
+
 ## Date: 2026-12-26 (v4.3.19)
 
 - Playback uses the same mpv status for the loading screen and footer. Startup retries no longer show a failure before they finish, playback continues after the loading screen closes, and quitting the app closes mpv.
