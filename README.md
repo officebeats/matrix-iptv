@@ -90,21 +90,25 @@ global `matrix-iptv` command.
 
 ### **Maintainer Release Command**
 
-For repo releases, use the built-in release automation:
+Bump the Rust and npm versions, then review, commit, and push the release
+commit to `main`:
 
 ```bash
-npm run release:update -- 4.0.21
+npm run release:update -- 4.3.19
 ```
 
-That updates the package versions only.
-
-When the version diff looks right, execute the full release flow:
+Run **Release Build** from `main` in GitHub Actions with `tag_name=v4.3.19`,
+or dispatch it with the GitHub CLI:
 
 ```bash
-npm run release:update -- 4.0.21 --execute
+gh workflow run release.yml --ref main -f tag_name=v4.3.19
 ```
 
-That will sync the package versions, commit, push `main`, create tag `v4.0.21`, and let GitHub Actions build binaries and create the GitHub release. npm publishing is optional and never blocks a release (manual `workflow_dispatch` with `publish_npm=true`).
+Do not push a tag first. The workflow tests the version of each Linux, macOS,
+and Windows binary before creating the tag and publishing all three together.
+On a build or upload failure, use **Re-run failed jobs** to keep the artifacts
+from successful builds. Leave `publish_npm` off unless you also need the legacy
+npm packages.
 
 ---
 

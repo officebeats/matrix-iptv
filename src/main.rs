@@ -188,6 +188,9 @@ async fn main() -> Result<(), anyhow::Error> {
     }
 
     let res = run_app(&mut terminal, &mut app, &player, tx, &mut rx).await;
+    // Explicit player teardown at exit (Player has no Drop impl on purpose:
+    // clones held by async tasks must never kill shared playback).
+    player.stop();
 
     // Restore Terminal
     disable_raw_mode()?;

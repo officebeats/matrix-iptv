@@ -26,30 +26,9 @@ git branch -M main
 git push -u origin main
 ```
 
-### 4. Create a Release (to trigger automated builds)
+### 4. Create a Release
 
-The provided GitHub Action triggers on tags starting with `v` (e.g., `v1.0.0`).
-
-```bash
-git tag v1.0.0
-git push origin v1.0.0
-```
-
-This will:
-
-1. Push the code to GitHub.
-2. Trigger the Build Action in `.github/workflows/release.yml`.
-3. Build binaries for **Windows**, **Linux**, and **macOS**.
-4. Create a "Release" on your GitHub page with the downloadable files attached automatically.
-
-### 5. Future Updates
-
-Whenever you make changes:
-
-```bash
-git add .
-git commit -m "Description of changes"
-git push origin main
-```
-
-To trigger a new downloadable release, just create a new tag (e.g., `v1.0.1`).
+Follow the [maintainer release instructions](../../README.md#maintainer-release-command)
+to bump versions and dispatch **Release Build** from the default branch. The
+workflow creates the tag and GitHub Release after the Windows, Linux, and macOS
+binaries are ready.

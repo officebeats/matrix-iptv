@@ -197,26 +197,13 @@ When a PR has the `ready-for-merge` label:
 
 ### Release Automation
 
-This repo now includes a single release helper:
+Run `npm run release:update -- <version>` to sync the Rust and npm versions
+and lockfiles. Review, commit, and push the release commit to `main`.
 
-```bash
-npm run release:update -- <version>
-```
-
-Use that to sync `package.json`, `package-lock.json`, and `packages/officebeats-matrix-iptv-cli/package.json`.
-
-To perform the full release:
-
-```bash
-npm run release:update -- <version> --execute
-```
-
-That command:
-- updates both npm package versions
-- commits the version bump
-- pushes `main`
-- creates and pushes tag `v<version>`
-- relies on `.github/workflows/release.yml` to handle build, GitHub release, and npm publish
+Dispatch **Release Build** from `main` with `tag_name=v<version>`. The workflow
+creates the tag after it has verified the binaries for all three platforms.
+See [Maintainer Release Command](README.md#maintainer-release-command) for the
+CLI equivalent and retry steps.
 
 ## Labels Reference
 

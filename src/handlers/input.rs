@@ -20,6 +20,43 @@ pub enum InputResult {
     UpdateRequested,
 }
 
+fn start_playback(
+    app: &mut App,
+    tx: &mpsc::Sender<AsyncAction>,
+    player: &player::Player,
+    url: String,
+    title: &str,
+) {
+    app.session.state_loading = true;
+    app.ui.player_error = None;
+    app.session.loading_message = Some(format!("Preparing: {title}..."));
+
+    let tx = tx.clone();
+    let player = player.clone();
+    let engine = app.config.preferred_player;
+    let use_default = app.config.use_default_mpv;
+    let smooth = app.config.smooth_motion;
+    tokio::spawn(async move {
+        let result = match player.play(&url, engine, use_default, smooth).await {
+            Ok(()) => player.wait_for_playback(10_000).await,
+            Err(e) => Err(e),
+        };
+        let action = match result {
+            Ok(true) => AsyncAction::PlayerStarted,
+            Ok(false) => AsyncAction::PlayerFailed("Player stopped before playback started".into()),
+            Err(e) => {
+                let message = e.to_string();
+                let diagnosis = player.diagnose_playback_failure(&message);
+                AsyncAction::PlayerFailed(match diagnosis.hint {
+                    Some(hint) => format!("{message}\n\nHint: {hint}"),
+                    None => message,
+                })
+            }
+        };
+        let _ = tx.send(action).await;
+    });
+}
+
 pub async fn handle_key_event(
     app: &mut App,
     key: KeyEvent,
@@ -272,35 +309,7 @@ pub async fn handle_key_event(
             KeyCode::Enter => {
                 if let Some(url) = app.pending_play_url.take() {
                     let title = app.pending_play_title.take().unwrap_or_default();
-                    app.session.state_loading = true;
-                    app.ui.player_error = None;
-                    app.session.loading_message = Some(format!("Preparing: {}...", title));
-                    let tx = tx.clone();
-                    let player = player.clone();
-                    let engine = app.config.preferred_player;
-                    let smooth = app.config.smooth_motion;
-                    let use_default = app.config.use_default_mpv;
-                    tokio::spawn(async move {
-                        let _ = tx
-                            .send(AsyncAction::LoadingMessage("Connecting...".to_string()))
-                            .await;
-                        match player.play(&url, engine, use_default, smooth).await {
-                            Ok(_) => match player.wait_for_playback(10000).await {
-                                Ok(true) => {
-                                    let _ = tx.send(AsyncAction::PlayerStarted).await;
-                                }
-                                _ => {
-                                    let log_err = player
-                                        .get_last_error_from_log()
-                                        .unwrap_or_else(|| "Failed to start".to_string());
-                                    let _ = tx.send(AsyncAction::PlayerFailed(log_err)).await;
-                                }
-                            },
-                            Err(e) => {
-                                let _ = tx.send(AsyncAction::PlayerFailed(e.to_string())).await;
-                            }
-                        }
-                    });
+                    start_playback(app, tx, player, url, &title);
                 }
                 app.show_play_details = false;
             }
@@ -1542,115 +1551,8 @@ pub async fn handle_key_event(
                                     if let Some(client) = &app.session.current_client {
                                         let id = get_id_str(&stream.stream_id);
                                         let url = client.get_stream_url(&id, "ts");
-                                        app.session.state_loading = true;
-                                        app.ui.player_error = None;
-                                        app.session.loading_message = Some(format!(
-                                            "Preparing Live Stream: {}...",
-                                            stream.name
-                                        ));
-                                        let tx = tx.clone();
-                                        let player = player.clone();
-                                        let stream_url = url.clone();
-                                        let use_default = app.config.use_default_mpv;
-                                        let engine = app.config.preferred_player;
-                                        let smooth = app.config.smooth_motion;
-                                        tokio::spawn(async move {
-                                            let _ = tx
-                                                .send(AsyncAction::LoadingMessage(
-                                                    "Connecting to stream server...".to_string(),
-                                                ))
-                                                .await;
-                                            match player
-                                                .play(&stream_url, engine, use_default, smooth)
-                                                .await
-                                            {
-                                                Ok(_) => {
-                                                    let _ = tx
-                                                        .send(AsyncAction::LoadingMessage(
-                                                            "Handshaking with player..."
-                                                                .to_string(),
-                                                        ))
-                                                        .await;
-                                                    tokio::time::sleep(
-                                                        std::time::Duration::from_millis(500),
-                                                    )
-                                                    .await;
-                                                    let _ = tx
-                                                        .send(AsyncAction::LoadingMessage(
-                                                            "Buffering video stream...".to_string(),
-                                                        ))
-                                                        .await;
-                                                    // Use enhanced monitoring
-                                                    match player
-                                                        .wait_for_playback_with_monitoring(10000)
-                                                        .await
-                                                    {
-                                                        Ok(true) => {
-                                                            let _ = tx
-                                                                .send(AsyncAction::PlayerStarted)
-                                                                .await;
-                                                        }
-                                                        Ok(false) => {
-                                                            let log_err = player
-                                                                .get_last_error_from_log()
-                                                                .unwrap_or_else(|| {
-                                                                    "Player exited unexpectedly"
-                                                                        .to_string()
-                                                                });
-                                                            // Use diagnostic to get hint
-                                                            let diagnosis = player
-                                                                .diagnose_playback_failure(
-                                                                    &log_err,
-                                                                );
-                                                            let hint_msg = match diagnosis.hint {
-                                                                Some(hint) => format!(
-                                                                    "{}\n\nHint: {}",
-                                                                    log_err, hint
-                                                                ),
-                                                                None => log_err,
-                                                            };
-                                                            let _ = tx
-                                                                .send(AsyncAction::PlayerFailed(
-                                                                    hint_msg,
-                                                                ))
-                                                                .await;
-                                                        }
-                                                        Err(e) => {
-                                                            // Use diagnostic for error message
-                                                            let diagnosis = player
-                                                                .diagnose_playback_failure(
-                                                                    &e.to_string(),
-                                                                );
-                                                            let hint_msg = match diagnosis.hint {
-                                                                Some(hint) => format!(
-                                                                    "{}\n\nHint: {}",
-                                                                    e, hint
-                                                                ),
-                                                                None => e.to_string(),
-                                                            };
-                                                            let _ = tx
-                                                                .send(AsyncAction::PlayerFailed(
-                                                                    hint_msg,
-                                                                ))
-                                                                .await;
-                                                        }
-                                                    }
-                                                }
-                                                Err(e) => {
-                                                    let diagnosis = player
-                                                        .diagnose_playback_failure(&e.to_string());
-                                                    let hint_msg = match diagnosis.hint {
-                                                        Some(hint) => {
-                                                            format!("{}\n\nHint: {}", e, hint)
-                                                        }
-                                                        None => e.to_string(),
-                                                    };
-                                                    let _ = tx
-                                                        .send(AsyncAction::PlayerFailed(hint_msg))
-                                                        .await;
-                                                }
-                                            }
-                                        });
+                                        let title = stream.name.clone();
+                                        start_playback(app, tx, player, url, &title);
                                     }
                                 }
                             }
@@ -2689,70 +2591,8 @@ pub async fn handle_key_event(
                                     app.pending_play_title = Some(stream.name.clone());
                                     app.show_play_details = true;
                                 } else {
-                                    app.session.state_loading = true;
-                                    app.ui.player_error = None;
-                                    app.session.loading_message =
-                                        Some(format!("Preparing: {}...", stream.name));
-                                    let tx = tx.clone();
-                                    let player = player.clone();
-                                    let stream_url = url.clone();
-                                    let use_default = app.config.use_default_mpv;
-                                    let engine = app.config.preferred_player;
-                                    let smooth = app.config.smooth_motion;
-                                    tokio::spawn(async move {
-                                        let _ = tx
-                                            .send(AsyncAction::LoadingMessage(
-                                                "Connecting to stream...".to_string(),
-                                            ))
-                                            .await;
-                                        match player
-                                            .play(&stream_url, engine, use_default, smooth)
-                                            .await
-                                        {
-                                            Ok(_) => {
-                                                let _ = tx
-                                                    .send(AsyncAction::LoadingMessage(
-                                                        "Buffering...".to_string(),
-                                                    ))
-                                                    .await;
-                                                match player.wait_for_playback(10000).await {
-                                                    Ok(true) => {
-                                                        let _ = tx
-                                                            .send(AsyncAction::PlayerStarted)
-                                                            .await;
-                                                    }
-                                                    Ok(false) => {
-                                                        let log_err = player
-                                                            .get_last_error_from_log()
-                                                            .unwrap_or_else(|| {
-                                                                "MPV exited unexpectedly"
-                                                                    .to_string()
-                                                            });
-                                                        let _ = tx
-                                                            .send(AsyncAction::PlayerFailed(
-                                                                format!(
-                                                                    "Player failed: {}",
-                                                                    log_err
-                                                                ),
-                                                            ))
-                                                            .await;
-                                                    }
-                                                    Err(e) => {
-                                                        let _ = tx
-                                                            .send(AsyncAction::PlayerFailed(
-                                                                format!("Playback error: {}", e),
-                                                            ))
-                                                            .await;
-                                                    }
-                                                }
-                                            }
-                                            Err(e) => {
-                                                let _ = tx
-                                                    .send(AsyncAction::PlayerFailed(e.to_string()))
-                                                    .await;
-                                            }
-                                        }
-                                    });
+                                    let title = stream.name.clone();
+                                    start_playback(app, tx, player, url, &title);
                                 }
                             }
                         }
@@ -3600,32 +3440,7 @@ pub async fn handle_key_event(
                         .title
                         .clone();
 
-                        app.session.state_loading = true;
-                        app.session.loading_message = Some(format!("Preparing: {}...", title));
-
-                        let tx = tx.clone();
-                        let player = player.clone();
-                        let use_default = app.config.use_default_mpv;
-                        let engine = app.config.preferred_player;
-                        let smooth = app.config.smooth_motion;
-                        tokio::spawn(async move {
-                            match player.play(&url, engine, use_default, smooth).await {
-                                Ok(_) => match player.wait_for_playback(10000).await {
-                                    Ok(true) => {
-                                        let _ = tx.send(AsyncAction::PlayerStarted).await;
-                                    }
-                                    _ => {
-                                        let log_err = player
-                                            .get_last_error_from_log()
-                                            .unwrap_or_else(|| "Failed to start".to_string());
-                                        let _ = tx.send(AsyncAction::PlayerFailed(log_err)).await;
-                                    }
-                                },
-                                Err(e) => {
-                                    let _ = tx.send(AsyncAction::PlayerFailed(e.to_string())).await;
-                                }
-                            }
-                        });
+                        start_playback(app, tx, player, url, &title);
                     }
                 }
                 _ => {}

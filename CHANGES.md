@@ -1,5 +1,12 @@
 # IPTV App Changes Summary
 
+## Date: 2026-12-26 (v4.3.19)
+
+- Playback uses the same mpv status for the loading screen and footer. Startup retries no longer show a failure before they finish, playback continues after the loading screen closes, and quitting the app closes mpv.
+- GitHub Releases publish the Linux, macOS, and Windows binaries together. npm publishing is optional and does not delay GitHub downloads.
+
+---
+
 ## Date: 2026-12-26 (v4.3.18)
 
 ### Changes Implemented
