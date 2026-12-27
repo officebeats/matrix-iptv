@@ -330,7 +330,8 @@ pub struct App {
     // UX improvements
     #[cfg(not(target_arch = "wasm32"))]
     pub scan_start_time: Option<std::time::Instant>, // For loading ETA
-    pub(crate) typeahead: String,
+    /// Typeahead jump buffer (visible in the header while non-empty).
+    pub typeahead: String,
     pub(crate) typeahead_last_key: Option<std::time::Instant>,
     pub category_channel_counts: std::collections::HashMap<String, usize>, // Counts per category_id
 
