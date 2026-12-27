@@ -37,6 +37,47 @@ impl StreamFormat {
 /// for the common display/GPU startup failure (mpv exits before the stream
 /// is even fetched, which used to surface as "Player exited unexpectedly").
 #[cfg(not(target_arch = "wasm32"))]
+fn parse_mpv_log_error(content: &str) -> Option<String> {
+    // Scan the whole file (fatal startup errors sit at the top,
+    // far above the last-15-lines window this used to check).
+    let mut fallback = None;
+    for line in content.lines().rev() {
+        let lower = line.to_lowercase();
+        // Skip capability/extension dumps (EGL_*/GL_* lines can contain
+        // "error" or "wayland" substrings without being failures).
+        if line.contains("EGL_") || line.contains("GL_") || lower.contains("extensions:") {
+            continue;
+        }
+        if lower.contains("initializing the vo window")
+            || lower.contains("suitable gpu context")
+            || lower.contains("could not open display")
+            || (lower.contains("[e]") || lower.contains("[f]"))
+                && lower.contains("wayland")
+                && (lower.contains("error") || lower.contains("failed"))
+        {
+            return Some(
+                "mpv could not open a video window (no display/GPU context). \
+                 Start the app from your normal desktop terminal — not via \
+                 su/ssh sessions that lack WAYLAND_DISPLAY/DISPLAY."
+                    .to_string(),
+            );
+        }
+        if lower.contains("404") && lower.contains("http") {
+            return Some("Stream not found (HTTP 404) — provider rejected this channel/format.".into());
+        }
+        if lower.contains("403") && lower.contains("http") {
+            return Some("Provider refused the stream (HTTP 403) — account limit or blocked client.".into());
+        }
+        if fallback.is_none()
+            && (lower.contains("error") || lower.contains("failed") || lower.contains("fatal"))
+        {
+            fallback = Some(line.split("]: ").last().unwrap_or(line));
+        }
+    }
+    fallback.map(|s| s.to_string())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn mpv_log_error() -> Option<String> {
     let tmp_log = std::env::temp_dir().join("matrix-iptv-mpv.log");
     let logs = [
@@ -46,38 +87,8 @@ pub fn mpv_log_error() -> Option<String> {
     ];
     for log_file in &logs {
         if let Ok(content) = std::fs::read_to_string(log_file) {
-            // Scan the whole file (fatal startup errors sit at the top,
-            // far above the last-15-lines window this used to check).
-            let mut fallback = None;
-            for line in content.lines().rev() {
-                let lower = line.to_lowercase();
-                if lower.contains("initializing the vo window")
-                    || lower.contains("suitable gpu context")
-                    || lower.contains("could not open display")
-                    || lower.contains("wayland")
-                        && (lower.contains("error") || lower.contains("failed"))
-                {
-                    return Some(
-                        "mpv could not open a video window (no display/GPU context). \
-                         Start the app from your normal desktop terminal — not via \
-                         su/ssh sessions that lack WAYLAND_DISPLAY/DISPLAY."
-                            .to_string(),
-                    );
-                }
-                if lower.contains("404") && lower.contains("http") {
-                    return Some("Stream not found (HTTP 404) — provider rejected this channel/format.".into());
-                }
-                if lower.contains("403") && lower.contains("http") {
-                    return Some("Provider refused the stream (HTTP 403) — account limit or blocked client.".into());
-                }
-                if fallback.is_none()
-                    && (lower.contains("error") || lower.contains("failed") || lower.contains("fatal"))
-                {
-                    fallback = Some(line.split("]: ").last().unwrap_or(line));
-                }
-            }
-            if let Some(line) = fallback {
-                return Some(line.to_string());
+            if let Some(err) = parse_mpv_log_error(&content) {
+                return Some(err);
             }
         }
     }
@@ -515,6 +526,59 @@ impl Player {
         Ok(())
     }
 
+    /// Scan XDG_RUNTIME_DIR, /run/user/<loginuid>, then every /run/user/*
+    /// directory for a live Wayland compositor socket.
+    #[cfg(target_os = "linux")]
+    fn find_wayland_socket() -> Option<(String, String)> {
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+            candidates.push(dir.to_string_lossy().into_owned());
+        }
+        if let Ok(uid) = std::fs::read_to_string("/proc/self/loginuid") {
+            let uid = uid.trim();
+            if !uid.is_empty() && uid != "4294967295" {
+                candidates.push(format!("/run/user/{}", uid));
+            }
+        }
+        if let Ok(dirs) = std::fs::read_dir("/run/user") {
+            for entry in dirs.flatten() {
+                let p = entry.path().to_string_lossy().into_owned();
+                if !candidates.contains(&p) {
+                    candidates.push(p);
+                }
+            }
+        }
+        for dir in candidates {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("wayland-") && !name.ends_with(".lock") {
+                        use std::os::unix::fs::FileTypeExt;
+                        if entry.file_type().map(|t| t.is_socket()).unwrap_or(false) {
+                            return Some((dir, name));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Fallback X11 display discovery from /tmp/.X11-unix/X*.
+    #[cfg(target_os = "linux")]
+    fn find_x11_display() -> Option<String> {
+        let entries = std::fs::read_dir("/tmp/.X11-unix").ok()?;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(num) = name.strip_prefix('X') {
+                if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                    return Some(format!(":{}", num));
+                }
+            }
+        }
+        None
+    }
+
     /// True when the mpv log shows a video-output/display startup failure.
     #[cfg(not(target_arch = "wasm32"))]
     fn failure_is_vo(fail: &str) -> bool {
@@ -841,8 +905,11 @@ impl Player {
             }
         }
 
-        // Common settings for both modes (one UA, one keep-open, log in temp dir)
+        // Truncate before each launch: mpv appends to --log-file, so a
+        // previous failed run's "Failed initializing GPU context" stayed
+        // in the file and made later failures misclassify as VO errors.
         let log_path = std::env::temp_dir().join("matrix-iptv-mpv.log");
+        let _ = std::fs::File::create(&log_path);
         cmd.arg("--msg-level=all=no")
            .arg("--term-status-msg=no")
            .arg("--input-terminal=no")
@@ -856,29 +923,23 @@ impl Player {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
-        // Linux display auto-discovery: sessions started via su/ssh often
-        // lose WAYLAND_DISPLAY even though the user's compositor socket
-        // exists. Point the child at the real socket when we can find it.
+        // Linux display auto-discovery: sessions started via su/ssh/root
+        // shells lose WAYLAND_DISPLAY even though the user's compositor
+        // socket exists. The old code only checked a single runtime dir
+        // derived from /proc/self/loginuid — under `su`/root that resolves
+        // to /run/user/0, which has no socket, so discovery silently failed
+        // and every VO attempt died. Now scan every /run/user/* session dir
+        // for a wayland socket, then fall back to X11 sockets.
         #[cfg(target_os = "linux")]
         {
             if std::env::var_os("WAYLAND_DISPLAY").is_none()
                 && std::env::var_os("DISPLAY").is_none()
             {
-                let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| {
-                    let uid = std::fs::read_to_string("/proc/self/loginuid")
-                        .map(|s| s.trim().to_string())
-                        .unwrap_or_else(|_| "1000".into());
-                    format!("/run/user/{}", uid)
-                });
-                if let Ok(entries) = std::fs::read_dir(&runtime) {
-                    for e in entries.flatten() {
-                        let name = e.file_name().to_string_lossy().to_string();
-                        if name.starts_with("wayland-") && !name.ends_with(".lock") {
-                            cmd.env("XDG_RUNTIME_DIR", &runtime);
-                            cmd.env("WAYLAND_DISPLAY", &name);
-                            break;
-                        }
-                    }
+                if let Some((runtime, socket)) = Self::find_wayland_socket() {
+                    cmd.env("XDG_RUNTIME_DIR", &runtime);
+                    cmd.env("WAYLAND_DISPLAY", &socket);
+                } else if let Some(display) = Self::find_x11_display() {
+                    cmd.env("DISPLAY", &display);
                 }
             }
         }
@@ -1187,17 +1248,18 @@ mod tests {
 
     #[test]
     fn vo_failure_log_yields_display_diagnosis() {
-        let p = std::env::temp_dir().join("matrix-iptv-mpv.log");
-        std::fs::write(
-            &p,
-            "[0.012][e][vo/gpu] Failed initializing any suitable GPU context!\n\
-             [0.015][f][cplayer] Error opening/initializing the VO window.\n",
-        )
-        .unwrap();
-        let err = mpv_log_error().expect("log error should be extracted");
+        let log = "[0.012][e][vo/gpu] Failed initializing any suitable GPU context!\n\
+                   [0.015][f][cplayer] Error opening/initializing the VO window.\n";
+        let err = parse_mpv_log_error(log).expect("log error should be extracted");
         assert!(err.contains("video window"), "got: {}", err);
         assert!(Player::failure_is_vo(&err));
-        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn log_error_ignores_egl_extension_lines() {
+        let log = "[0.100][v][vo/gpu] GL_KHR_no_error EGL_EXT_wayland_failed_fake\n\
+                   [0.200][v][vo/gpu] Extensions: GL_EXT_error_handling\n";
+        assert!(parse_mpv_log_error(log).is_none());
     }
 
     #[test]

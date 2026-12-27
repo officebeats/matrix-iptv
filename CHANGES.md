@@ -1,5 +1,10 @@
 # IPTV App Changes Summary
 
+## Unreleased (mpv reliability)
+
+- Playback recovers when the app is started without display variables (su/ssh/root shells): the desktop compositor socket is found across all login sessions with an X11 fallback, and video outputs are retried per OS before any error is shown.
+- Error messages now report the actual failure cause; the startup log resets per attempt so a previous run's error can no longer misclassify a retry, and capability-dump lines are ignored during classification.
+
 ## v4.3.20
 
 - The focused live channel’s program information refreshes at the program boundary or after one minute; missing data and network errors get short retry delays instead of being cached for the session. Health checks never run during playback.
