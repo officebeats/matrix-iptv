@@ -100,14 +100,17 @@ fn sports_clock_text(score: &crate::scores::ScoreGame, user_tz: &Tz) -> String {
                 .unwrap_or(score.display_clock.as_str())
                 .trim();
 
-            if !clock.is_empty() && clock != "00:00" {
+            // ESPN sends sub-second residue ("0.0"/"0.1") when a period ends
+            // on the horn; a zero clock carries no information — show the
+            // break label instead of parroting the residue.
+            if !is_zero_clock(clock) {
                 if detail.is_empty() || detail == clock || detail.contains(clock) {
                     clock.to_string()
                 } else {
                     format!("{} - {}", clock, detail)
                 }
             } else if !detail.is_empty() {
-                detail.to_string()
+                compact_break_label(detail)
             } else {
                 "LIVE".to_string()
             }
@@ -122,27 +125,36 @@ fn sports_clock_text(score: &crate::scores::ScoreGame, user_tz: &Tz) -> String {
     }
 }
 
-fn score_team_label(abbr: &str, team_name: &str) -> String {
-    let abbr = abbr.trim();
-    if !abbr.is_empty() {
-        return abbr.to_string();
-    }
-
-    team_name
-        .split_whitespace()
-        .last()
-        .unwrap_or(team_name)
-        .to_string()
+/// ESPN clock values that carry no information (period breaks, horn residue).
+fn is_zero_clock(clock: &str) -> bool {
+    matches!(clock.trim(), "" | "00:00" | "0:00" | "0.0" | "0.1")
 }
 
-fn sports_score_text(score: &crate::scores::ScoreGame) -> String {
-    format!(
-        "{} {}-{} {}",
-        score_team_label(&score.home_abbr, &score.home_team),
-        score.home_score,
-        score.away_score,
-        score_team_label(&score.away_abbr, &score.away_team)
-    )
+/// Break labels are verbose for a narrow column ("Halftime").
+fn compact_break_label(detail: &str) -> String {
+    match detail {
+        "Halftime" => "HT".to_string(),
+        _ => detail.to_string(),
+    }
+}
+
+/// Resolve the score for the status column: direct channel-name match wins;
+/// generic multi-feed titles ("NBA LIVE [KM] 13") fall back to the EPG
+/// program title, which usually names the matchup.
+fn score_for_cell<'a>(
+    app: &'a App,
+    direct: Option<&'a crate::scores::ScoreGame>,
+    epg_title: Option<&String>,
+) -> Option<&'a crate::scores::ScoreGame> {
+    direct.or_else(|| {
+        epg_title.and_then(|t| {
+            if t.is_empty() {
+                None
+            } else {
+                app.get_score_for_stream(t)
+            }
+        })
+    })
 }
 
 fn sports_now_playing_cell(
@@ -150,6 +162,10 @@ fn sports_now_playing_cell(
     user_tz: &Tz,
     is_blink_on: bool,
 ) -> Cell<'static> {
+    // Status only, never the scoreline: whenever a score matched, the
+    // channel cell already renders "HOME [h] vs [a] AWAY" in team colors,
+    // so a score here would be pure duplication (and overflow the column).
+    // 0-0 for scheduled games is noise, so pre-game shows start time only.
     let mut spans = Vec::new();
 
     if score.status_state == "in" {
@@ -168,13 +184,6 @@ fn sports_now_playing_cell(
         sports_clock_text(score, user_tz),
         Style::default()
             .fg(Color::Rgb(255, 200, 80))
-            .add_modifier(Modifier::BOLD),
-    ));
-    spans.push(Span::styled(" | ", Style::default().fg(TEXT_DIM)));
-    spans.push(Span::styled(
-        sports_score_text(score),
-        Style::default()
-            .fg(TEXT_PRIMARY)
             .add_modifier(Modifier::BOLD),
     ));
 
@@ -823,8 +832,9 @@ pub fn render_streams_pane(f: &mut Frame, app: &mut App, area: Rect, border_colo
             let epg_title = app.session.focused.epg.get(&s.stream_id);
             let sports_now_playing_context =
                 is_current_live_category_sports(app) || parsed.sports_event.is_some();
+            let cell_score = score_for_cell(app, score_data, epg_title);
             let epg_cell = if sports_now_playing_context {
-                if let Some(score) = score_data {
+                if let Some(score) = cell_score {
                     sports_now_playing_cell(score, &user_tz, is_blink_on)
                 } else if let Some(st) = parsed.start_time {
                     Cell::from(Span::styled(
@@ -1252,8 +1262,11 @@ pub fn render_channel_detail_panel(f: &mut Frame, app: &mut App, area: Rect, bor
         let score_data = app.get_score_for_stream(&parsed.display_name);
         let (status_label, status_spans) = if let Some(score) = score_data {
             if score.status_state == "in" {
-                let clock = if !score.display_clock.is_empty() && score.display_clock != "00:00" {
+                // Zero clocks ("0.0"/"0.1" horn residue) carry no information.
+                let clock = if !is_zero_clock(&score.display_clock) {
                     format!(" — {}", score.display_clock)
+                } else if score.status_detail.eq_ignore_ascii_case("halftime") {
+                    " — HT".to_string()
                 } else {
                     String::new()
                 };
@@ -1611,9 +1624,16 @@ pub fn render_channel_detail_panel(f: &mut Frame, app: &mut App, area: Rect, bor
         Some(crate::parser::Quality::SD) => "480p SD",
         None => "1080p Standard",
     };
+    // Leave a one-space gap between the columns; shorten the audio label
+    // when the pane is too narrow for the full "Dolby 5.1/Stereo".
+    let audio_str = if half + 1 + "Dolby 5.1/Stereo".len() <= w {
+        "Dolby 5.1/Stereo"
+    } else {
+        "Dolby 5.1"
+    };
     lines.push(Line::from(vec![
-        Span::styled(format!("{:<half$}", profile_str), value_style),
-        Span::styled("Dolby 5.1/Stereo", value_style),
+        Span::styled(format!("{:<half$} ", profile_str), value_style),
+        Span::styled(audio_str, value_style),
     ]));
 
     // EPG Live Progress Bar
@@ -1740,9 +1760,10 @@ pub fn render_stream_details_pane(f: &mut Frame, app: &mut App, area: Rect, bord
 
     if let Some(score) = score_data {
         if score.status_state == "in" {
-            let display_clock = if !score.display_clock.is_empty() && score.display_clock != "00:00"
-            {
+            let display_clock = if !is_zero_clock(&score.display_clock) {
                 format!("{} — {}", score.display_clock, score.status_detail)
+            } else if !score.status_detail.is_empty() {
+                compact_break_label(&score.status_detail)
             } else {
                 score.status_detail.clone()
             };
@@ -1911,4 +1932,85 @@ pub fn render_stream_details_pane(f: &mut Frame, app: &mut App, area: Rect, bord
         Span::styled(" to watch", Style::default().fg(TEXT_SECONDARY)),
     ]));
     f.render_widget(Paragraph::new(right), sub_chunks[1]);
+}
+
+#[cfg(test)]
+mod sports_cell_tests {
+    use super::*;
+    use crate::scores::ScoreGame;
+
+    fn halftime_game() -> ScoreGame {
+        ScoreGame {
+            id: "1".to_string(),
+            league: "NBA".to_string(),
+            start_time: String::new(),
+            status_state: "in".to_string(),
+            status_detail: "Halftime".to_string(),
+            home_team: "Cleveland Cavaliers".to_string(),
+            home_score: "53".to_string(),
+            home_abbr: "CLE".to_string(),
+            home_color: None,
+            home_record: None,
+            home_logo: None,
+            away_team: "Washington Wizards".to_string(),
+            away_score: "52".to_string(),
+            away_abbr: "WSH".to_string(),
+            away_color: None,
+            away_record: None,
+            away_logo: None,
+            display_clock: "0.1".to_string(),
+            period: 2,
+            venue_name: None,
+            venue_city: None,
+            venue_state: None,
+            broadcasts: Vec::new(),
+            last_play: None,
+            home_win_pct: None,
+            away_win_pct: None,
+            headline: None,
+            series_summary: None,
+            top_scorer: None,
+        }
+    }
+
+    #[test]
+    fn zero_clock_covers_horn_residue() {
+        for c in ["", "00:00", "0:00", "0.0", "0.1"] {
+            assert!(is_zero_clock(c), "{:?} should be zero", c);
+        }
+        for c in ["7:38", "12:00", "5:35"] {
+            assert!(!is_zero_clock(c), "{:?} should be live", c);
+        }
+    }
+
+    #[test]
+    fn halftime_compacts_to_ht() {
+        assert_eq!(compact_break_label("Halftime"), "HT");
+        assert_eq!(compact_break_label("End of 1st"), "End of 1st");
+    }
+
+    #[test]
+    fn epg_title_fallback_matches_game() {
+        let mut app = App::new();
+        app.live_scores = vec![halftime_game()];
+        // Generic multi-feed title matches nothing directly...
+        assert!(app.get_score_for_stream("NBA LIVE [KM] 13").is_none());
+        let via_epg = score_for_cell(
+            &app,
+            None,
+            Some("Cleveland Cavaliers vs Washington Wizards".to_string()).as_ref(),
+        );
+        // ...but the EPG program title resolves the same game.
+        assert!(via_epg.is_some());
+        assert_eq!(via_epg.unwrap().home_abbr, "CLE");
+        // Direct match wins without consulting EPG.
+        let direct = app.get_score_for_stream("Cleveland Cavaliers vs Washington Wizards");
+        let epg = Some("Anything Else".to_string());
+        assert_eq!(
+            score_for_cell(&app, direct, epg.as_ref()).unwrap().home_abbr,
+            "CLE"
+        );
+        // Empty EPG title resolves to nothing.
+        assert!(score_for_cell(&app, None, Some(String::new()).as_ref()).is_none());
+    }
 }

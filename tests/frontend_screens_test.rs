@@ -1,6 +1,8 @@
 use matrix_iptv_lib::api::{Category, Stream};
 use matrix_iptv_lib::app::{App, CurrentScreen, Pane};
+use matrix_iptv_lib::config::PlaylistMode;
 use matrix_iptv_lib::flex_id::FlexId;
+use matrix_iptv_lib::scores::ScoreGame;
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use ratatui::{layout::Rect, style::Color};
@@ -373,7 +375,70 @@ fn test_search_filtering_series() {
 
 // ─── Test 7: Navigation Boundary Checks ────────────────────────────────────────
 
+fn halftime_game() -> ScoreGame {
+    ScoreGame {
+        id: "1".to_string(),
+        league: "NBA".to_string(),
+        start_time: String::new(),
+        status_state: "in".to_string(),
+        status_detail: "Halftime".to_string(),
+        home_team: "Cleveland Cavaliers".to_string(),
+        home_score: "53".to_string(),
+        home_abbr: "CLE".to_string(),
+        home_color: None,
+        home_record: None,
+        home_logo: None,
+        away_team: "Washington Wizards".to_string(),
+        away_score: "52".to_string(),
+        away_abbr: "WSH".to_string(),
+        away_color: None,
+        away_record: None,
+        away_logo: None,
+        display_clock: "0.1".to_string(),
+        period: 2,
+        venue_name: None,
+        venue_city: None,
+        venue_state: None,
+        broadcasts: Vec::new(),
+        last_play: None,
+        home_win_pct: None,
+        away_win_pct: None,
+        headline: None,
+        series_summary: None,
+        top_scorer: None,
+    }
+}
+
+/// A halftime game whose title already carries the score renders a compact
+/// status: no horn-residue clock, no repeated scoreline.
 #[test]
+fn test_sports_status_column_dedupes_title_score() {
+    let mut app = App::new();
+    app.config.playlist_mode = PlaylistMode::Default;
+    app.live_scores = vec![halftime_game()];
+    app.all_streams = vec![make_stream(
+        1,
+        "Cleveland Cavaliers [53] vs [52] Washington Wizards",
+    )];
+    app.current_screen = CurrentScreen::Streams;
+    app.active_pane = Pane::Streams;
+    app.update_search();
+
+    let text = render_frame_text(&mut app);
+    assert!(
+        text.contains("HT"),
+        "halftime break should render compactly"
+    );
+    assert!(
+        !text.contains("0.1"),
+        "horn-residue clock must not leak into the UI"
+    );
+    assert!(
+        !text.contains("53-52"),
+        "scoreline in title must not repeat in the status column"
+    );
+}
+
 fn test_navigation_boundaries() {
     let mut app = App::new();
     app.config.playlist_mode = matrix_iptv_lib::config::PlaylistMode::Default;
