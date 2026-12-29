@@ -1,7 +1,8 @@
 name: CI cross-build check
 
-# Proves the release cross-compile works on every PR without cutting
-# a release: same targets, same linker, compile only.
+# Proves the release builds on every PR without cutting a release:
+# native Linux plus Windows via the official Microsoft SDK (xwin).
+# macOS still builds on its native runner at release time.
 on:
   pull_request:
     branches: [main]
@@ -9,31 +10,43 @@ on:
 
 jobs:
   cross-check:
-    name: Cross-compile all release targets
+    name: Check ${{ matrix.target }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            builder: cargo
+          - target: x86_64-pc-windows-msvc
+            builder: xwin
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-gnu, x86_64-pc-windows-gnu, aarch64-apple-darwin
+          targets: x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: distribution
-      - name: Install cross linker
-        uses: goto-bus-stop/setup-zig@v2
+      - name: Restore cargo-xwin
+        if: matrix.builder == 'xwin'
+        id: xwin-cache
+        uses: actions/cache@v4
         with:
-          version: 0.15.2
-      - name: Install cargo-zigbuild
-        run: cargo install --locked cargo-zigbuild
-      - name: Compile all targets
+          path: |
+            ~/.cargo/bin/cargo-xwin
+            ~/.xwin
+          key: cargo-xwin-v1
+      - name: Install cargo-xwin
+        if: matrix.builder == 'xwin' && steps.xwin-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-xwin
+      - name: Compile target
         run: |
-          cargo build --release --locked --bin matrix-iptv --target x86_64-unknown-linux-gnu
-          cargo zigbuild --release --locked --bin matrix-iptv --target x86_64-pc-windows-gnu
-          cargo zigbuild --release --locked --bin matrix-iptv --target aarch64-apple-darwin
-          file target/x86_64-pc-windows-gnu/release/matrix-iptv.exe \
-               target/aarch64-apple-darwin/release/matrix-iptv
+          if [[ "${{ matrix.builder }}" == "xwin" ]]; then
+            cargo xwin build --release --locked --bin matrix-iptv --target ${{ matrix.target }}
+          else
+            cargo build --release --locked --bin matrix-iptv --target ${{ matrix.target }}
+          fi

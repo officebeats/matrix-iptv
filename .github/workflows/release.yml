@@ -20,26 +20,28 @@ env:
 
 jobs:
   build:
-    # Three Ubuntu runners cross-compile in parallel: no macOS/Windows
-    # queue roulette, one warm shared cache, deterministic <3 minutes.
+    # Linux builds natively, Windows cross-compiles with the official
+    # Microsoft SDK (xwin, same msvc target as before), macOS builds
+    # natively. No foreign SDK mirrors, no queue roulette for 2 of 3.
     name: Build ${{ matrix.asset }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
             asset: matrix-iptv-linux
-            native: true
-          - target: x86_64-pc-windows-gnu
+            builder: cargo
+          - os: ubuntu-latest
+            target: x86_64-pc-windows-msvc
             asset: matrix-iptv-windows.exe
-            native: false
-          - target: aarch64-apple-darwin
+            builder: xwin
+          - os: macos-latest
+            target: aarch64-apple-darwin
             asset: matrix-iptv-macos
-            native: false
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
+            builder: cargo
 
     steps:
       - uses: actions/checkout@v6
@@ -67,44 +69,44 @@ jobs:
         with:
           shared-key: distribution
 
-      - name: Install cross linker
-        uses: goto-bus-stop/setup-zig@v2
-        with:
-          version: 0.15.2
-
-      - name: Restore cargo-zigbuild
-        id: zigbuild-cache
+      - name: Restore cargo-xwin
+        if: matrix.builder == 'xwin'
+        id: xwin-cache
         uses: actions/cache@v4
         with:
-          path: ~/.cargo/bin/cargo-zigbuild
-          key: cargo-zigbuild-v1
+          path: |
+            ~/.cargo/bin/cargo-xwin
+            ~/.xwin
+          key: cargo-xwin-v1
 
-      - name: Install cargo-zigbuild
-        if: steps.zigbuild-cache.outputs.cache-hit != 'true'
-        run: cargo install --locked cargo-zigbuild
+      - name: Install cargo-xwin
+        if: matrix.builder == 'xwin' && steps.xwin-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-xwin
 
       - name: Build and verify the shipped binary
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
           ASSET: ${{ matrix.asset }}
-          NATIVE: ${{ matrix.native }}
+          BUILDER: ${{ matrix.builder }}
         run: |
-          if [[ "$NATIVE" == "true" ]]; then
-            cargo build --release --locked --bin matrix-iptv --target "$TARGET"
-            binary="target/$TARGET/release/matrix-iptv"
-            actual="$("$binary" --version)"
-            if [[ "$actual" != "matrix-iptv ${RELEASE_TAG#v}" ]]; then
-              echo "::error::Unexpected binary version: $actual"
-              exit 1
-            fi
+          if [[ "$BUILDER" == "xwin" ]]; then
+            cargo xwin build --release --locked --bin matrix-iptv --target "$TARGET"
           else
-            cargo zigbuild --release --locked --bin matrix-iptv --target "$TARGET"
-            binary="target/$TARGET/release/matrix-iptv"
-            [[ "$ASSET" == *.exe ]] && binary="$binary.exe"
+            cargo build --release --locked --bin matrix-iptv --target "$TARGET"
+          fi
+          binary="target/$TARGET/release/matrix-iptv"
+          [[ "$ASSET" == *.exe ]] && binary="$binary.exe"
+          if [[ "$BUILDER" == "xwin" ]]; then
             file "$binary"
             if [[ ! -s "$binary" ]]; then
               echo "::error::Empty binary: $binary"
+              exit 1
+            fi
+          else
+            actual="$("$binary" --version)"
+            if [[ "${actual%$'\r'}" != "matrix-iptv ${RELEASE_TAG#v}" ]]; then
+              echo "::error::Unexpected binary version: $actual"
               exit 1
             fi
           fi
