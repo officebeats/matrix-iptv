@@ -20,22 +20,13 @@ env:
 
 jobs:
   build:
-    name: Build ${{ matrix.asset }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            binary: matrix-iptv
-            asset: matrix-iptv-linux
-          - os: windows-latest
-            binary: matrix-iptv.exe
-            asset: matrix-iptv-windows.exe
-          - os: macos-latest
-            binary: matrix-iptv
-            asset: matrix-iptv-macos
+    # One Linux runner cross-compiles all three assets: no macOS/Windows
+    # queue roulette, one warm cache, deterministic ~5 minutes.
+    name: Build all release assets
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
 
     steps:
       - uses: actions/checkout@v6
@@ -54,6 +45,8 @@ jobs:
           node scripts/release.js --check "$RELEASE_TAG"
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu, x86_64-pc-windows-gnu, aarch64-apple-darwin
 
       # Releases run on the default branch so future versions can restore
       # the cache. A cache saved by a tag push is scoped to that tag.
@@ -61,25 +54,39 @@ jobs:
         with:
           shared-key: distribution
 
-      - name: Build and verify the shipped binary
+      - name: Install cross linker
+        uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.15.2
+
+      - name: Install cargo-zigbuild
+        run: cargo install --locked cargo-zigbuild
+
+      - name: Build and verify all shipped binaries
         shell: bash
-        env:
-          BINARY: ${{ matrix.binary }}
-          ASSET: ${{ matrix.asset }}
         run: |
-          cargo build --release --locked --bin matrix-iptv
-          binary="target/release/$BINARY"
-          actual="$("$binary" --version)"
-          if [[ "${actual%$'\r'}" != "matrix-iptv ${RELEASE_TAG#v}" ]]; then
+          cargo build --release --locked --bin matrix-iptv --target x86_64-unknown-linux-gnu
+          cargo zigbuild --release --locked --bin matrix-iptv --target x86_64-pc-windows-gnu
+          cargo zigbuild --release --locked --bin matrix-iptv --target aarch64-apple-darwin
+          linux_bin="target/x86_64-unknown-linux-gnu/release/matrix-iptv"
+          actual="$("$linux_bin" --version)"
+          if [[ "$actual" != "matrix-iptv ${RELEASE_TAG#v}" ]]; then
             echo "::error::Unexpected binary version: $actual"
             exit 1
           fi
-          mv "$binary" "target/release/$ASSET"
+          file target/x86_64-pc-windows-gnu/release/matrix-iptv.exe \
+               target/aarch64-apple-darwin/release/matrix-iptv
+          mv "$linux_bin" target/matrix-iptv-linux
+          mv target/x86_64-pc-windows-gnu/release/matrix-iptv.exe target/matrix-iptv-windows.exe
+          mv target/aarch64-apple-darwin/release/matrix-iptv target/matrix-iptv-macos
 
       - uses: actions/upload-artifact@v6
         with:
-          name: ${{ matrix.asset }}
-          path: target/release/${{ matrix.asset }}
+          name: matrix-iptv-bundle
+          path: |
+            target/matrix-iptv-linux
+            target/matrix-iptv-windows.exe
+            target/matrix-iptv-macos
           if-no-files-found: error
           compression-level: 1
           overwrite: true

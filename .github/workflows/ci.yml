@@ -1,0 +1,39 @@
+name: CI cross-build check
+
+# Proves the release cross-compile works on every PR without cutting
+# a release: same targets, same linker, compile only.
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  cross-check:
+    name: Cross-compile all release targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu, x86_64-pc-windows-gnu, aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: distribution
+      - name: Install cross linker
+        uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.15.2
+      - name: Install cargo-zigbuild
+        run: cargo install --locked cargo-zigbuild
+      - name: Compile all targets
+        run: |
+          cargo build --release --locked --bin matrix-iptv --target x86_64-unknown-linux-gnu
+          cargo zigbuild --release --locked --bin matrix-iptv --target x86_64-pc-windows-gnu
+          cargo zigbuild --release --locked --bin matrix-iptv --target aarch64-apple-darwin
+          file target/x86_64-pc-windows-gnu/release/matrix-iptv.exe \
+               target/aarch64-apple-darwin/release/matrix-iptv
