@@ -83,6 +83,10 @@ jobs:
         if: matrix.builder == 'xwin' && steps.xwin-cache.outputs.cache-hit != 'true'
         run: cargo install --locked cargo-xwin
 
+      - name: Install LLVM archiver for ring
+        if: matrix.builder == 'xwin'
+        run: sudo apt-get update -y && sudo apt-get install -y llvm
+
       - name: Build and verify the shipped binary
         shell: bash
         env:
