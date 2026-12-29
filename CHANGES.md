@@ -7,6 +7,13 @@
 - Search no longer resets your cursor on every background load — selection resets only when the query itself changes. Query result lists stay capped at 1000 with the pane title showing position; base lists remain fully navigable.
 - Series "ALL" loads the full series catalog and rebuilds per-category indices; All-Series HTTP errors surface instead of parsing as empty.
 
+## Unreleased (TUI animation and input)
+
+- The animated border redraws on an idle timer instead of waiting for terminal input.
+- Home has a first-class `+ add playlist` row (Enter or `n`); the footer already listed `n add`.
+- First-time setup accepts pasted credentials; `t` and `T` remain literal password characters, and `Ctrl+T` toggles password visibility. Account login fields also accept paste.
+- The add-playlist form has an explicit Xtream vs M3U choice; M3U hides username/password and uses the full playlist URL.
+
 ## Unreleased (mpv reliability)
 
 - Playback recovers when the app is started without display variables (su/ssh/root shells): the desktop compositor socket is found across all login sessions with an X11 fallback, and video outputs are retried per OS before any error is shown.

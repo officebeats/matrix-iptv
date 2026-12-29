@@ -2,7 +2,7 @@ use crate::api::{IptvClient, M3uClient, XtreamClient};
 use crate::config::{Account, AccountType, CategorySortOrder};
 use ratatui::{
     backend::Backend,
-    crossterm::event::{self, Event, KeyCode, KeyEventKind},
+    crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
@@ -88,13 +88,15 @@ where
         }
 
         if crossterm::event::poll(tick_rate)? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press {
-                    handle_key(&mut state, key.code);
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    handle_key_event(&mut state, key);
                     if state.step == OnboardingStep::Success && key.code == KeyCode::Enter {
                         return Ok(state.success_account.take());
                     }
                 }
+                Event::Paste(text) => paste_text(&mut state, &text),
+                _ => {}
             }
         }
 
@@ -144,6 +146,34 @@ where
     }
 }
 
+fn handle_key_event(state: &mut OnboardingState, key: KeyEvent) {
+    if state.step == OnboardingStep::Credentials
+        && state.active_field == 3
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('t' | 'T'))
+    {
+        state.show_password = !state.show_password;
+        return;
+    }
+
+    handle_key(state, key.code);
+}
+
+fn paste_text(state: &mut OnboardingState, text: &str) {
+    if state.step != OnboardingStep::Credentials {
+        return;
+    }
+
+    let text = text.trim_matches(['\r', '\n']);
+    let field = match state.active_field {
+        0 => &mut state.input_name,
+        1 => &mut state.input_url,
+        2 => &mut state.input_username,
+        _ => &mut state.input_password,
+    };
+    field.push_str(text);
+}
+
 fn handle_key(state: &mut OnboardingState, key: KeyCode) {
     match state.step {
         OnboardingStep::Welcome => match key {
@@ -171,18 +201,6 @@ fn handle_key(state: &mut OnboardingState, key: KeyCode) {
                     } else {
                         state.active_field -= 1;
                     }
-                }
-                KeyCode::Char('t') | KeyCode::Char('T') if state.active_field != 3 => {
-                    // If not in password field, 't' can be typed OR used as toggle?
-                    // Let's just allow typing for now, and have a dedicated key if needed.
-                    // Actually, let's just use Ctrl-T for toggle or something safer.
-                    // Or only toggle if not focused on a text field? but they are always focused.
-                    // Standard pattern: keep it simple.
-                    append_char(state, 't');
-                }
-                KeyCode::Char('T') if state.active_field != 3 => append_char(state, 'T'),
-                KeyCode::Char('t') | KeyCode::Char('T') if state.active_field == 3 => {
-                    state.show_password = !state.show_password;
                 }
                 KeyCode::Enter => {
                     if state.input_url.is_empty() {
@@ -500,10 +518,10 @@ fn render_how_to_get(f: &mut Frame, _state: &OnboardingState, area: Rect) {
         Line::from("• Password"),
         Line::from(""),
         Line::from(Span::styled(
-            "Ask specifically for Xtream Codes credentials.",
+            "Xtream Codes: server URL, username, and password.",
             Style::default().fg(crate::ui::colors::TEXT_SECONDARY),
         )),
-        Line::from("M3U-only access can work elsewhere, but this FTUE expects Xtream credentials."),
+        Line::from("M3U playlist: enter the full playlist URL; leave username/password blank."),
     ])
     .wrap(Wrap { trim: true });
     f.render_widget(left_text, left);
@@ -555,7 +573,7 @@ fn render_credentials(f: &mut Frame, state: &OnboardingState, area: Rect) {
         area,
         "STEP 3/4",
         "enter credentials and validate the provider",
-        "Use the exact values from your provider. The connection test only proceeds once URL, username, and password are present.",
+        "Xtream needs URL, username, and password. For M3U, enter the full playlist URL and leave username/password blank.",
     );
 
     let chunks = Layout::default()
@@ -590,7 +608,7 @@ fn render_credentials(f: &mut Frame, state: &OnboardingState, area: Rect) {
         Line::from(""),
         Line::from("• [Tab] or [Down] moves forward"),
         Line::from("• [Shift+Tab] or [Up] moves backward"),
-        Line::from("• [T] toggles password visibility while Password is focused"),
+        Line::from("• [Ctrl+T] toggles password visibility while Password is focused"),
         Line::from("• [Enter] starts validation"),
     ])
     .wrap(Wrap { trim: true });
@@ -683,7 +701,7 @@ fn render_credentials(f: &mut Frame, state: &OnboardingState, area: Rect) {
     let mut hints = vec![Line::from(vec![
         Span::styled("[Tab]", Style::default().add_modifier(Modifier::BOLD)),
         Span::raw(" next field   "),
-        Span::styled("[T]", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled("[Ctrl+T]", Style::default().add_modifier(Modifier::BOLD)),
         Span::raw(" reveal password   "),
         Span::styled("[Enter]", Style::default().add_modifier(Modifier::BOLD)),
         Span::styled(
@@ -914,4 +932,57 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(popup_layout[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn credential_state() -> OnboardingState {
+        OnboardingState {
+            step: OnboardingStep::Credentials,
+            active_field: 3,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn password_t_and_uppercase_t_are_typed_literally() {
+        let mut state = credential_state();
+
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('T'), KeyModifiers::SHIFT),
+        );
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
+        );
+
+        assert_eq!(state.input_password, "Tt");
+        assert!(!state.show_password);
+    }
+
+    #[test]
+    fn control_t_toggles_password_visibility_without_typing() {
+        let mut state = credential_state();
+
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+        );
+
+        assert!(state.show_password);
+        assert!(state.input_password.is_empty());
+    }
+
+    #[test]
+    fn password_paste_appends_text_and_strips_terminal_newline() {
+        let mut state = credential_state();
+        state.input_password = "prefix".to_string();
+
+        paste_text(&mut state, "suffix\r\n");
+
+        assert_eq!(state.input_password, "prefixsuffix");
+    }
 }

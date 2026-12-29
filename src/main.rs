@@ -1,9 +1,13 @@
 ﻿use std::{io, time::Duration};
 use tokio::time::interval;
+use futures::{FutureExt, StreamExt};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event},
+    event::{
+        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, EventStream,
+    },
     execute,
     terminal::{
         disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen,
@@ -113,6 +117,7 @@ async fn main() -> Result<(), anyhow::Error> {
         stdout,
         EnterAlternateScreen,
         EnableMouseCapture,
+        EnableBracketedPaste,
         Clear(ClearType::All)
     )?;
     let backend = CrosstermBackend::new(stdout);
@@ -138,7 +143,8 @@ async fn main() -> Result<(), anyhow::Error> {
             execute!(
                 terminal.backend_mut(),
                 LeaveAlternateScreen,
-                DisableMouseCapture
+                DisableMouseCapture,
+                DisableBracketedPaste
             )?;
             terminal.show_cursor()?;
             return Ok(());
@@ -197,7 +203,8 @@ async fn main() -> Result<(), anyhow::Error> {
     execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
-        DisableMouseCapture
+        DisableMouseCapture,
+        DisableBracketedPaste
     )?;
     terminal.show_cursor()?;
 
@@ -254,6 +261,7 @@ async fn run_app<B: ratatui::backend::Backend>(
     // result, player state, or an animation/loading tick). A static catalog
     // screen costs ~0% CPU; previously this loop redrew at ~30-60fps forever.
     let mut dirty = true;
+    let mut event_stream = EventStream::new();
     loop {
         dirty |= app.flush_search_if_due();
         if app.needs_stream_refresh {
@@ -483,14 +491,17 @@ async fn run_app<B: ratatui::backend::Backend>(
         } else {
             Duration::from_millis(100)
         };
-        if event::poll(wake)? {
+        let incoming = tokio::select! {
+            event = event_stream.next() => event,
+            _ = tokio::time::sleep(wake) => None,
+        };
+        if let Some(incoming) = incoming {
             dirty = true;
-            // Drain all pending key repeats before rendering: coalesces a
-            // held arrow key into one state update + one frame, no overshoot.
+            let mut next_event = Some(incoming?);
             let mut drained_events = 0;
-            while event::poll(Duration::from_millis(0))? && drained_events < 64 {
+            while let Some(event) = next_event {
                 drained_events += 1;
-                match event::read()? {
+                match event {
                     Event::Key(key) => {
                         match handlers::input::handle_key_event(app, key, &tx, player).await? {
                             handlers::input::InputResult::Quit => return Ok(None),
@@ -501,13 +512,23 @@ async fn run_app<B: ratatui::backend::Backend>(
                     Event::Mouse(mouse) => {
                         handlers::mouse::handle_mouse_event(app, mouse, &tx);
                     }
+                    Event::Paste(text) => {
+                        handlers::input::handle_paste(app, &text);
+                    }
                     Event::Resize(_, _) => {}
                     _ => {}
                 }
+
+                if drained_events >= 64 {
+                    break;
+                }
+                next_event = match event_stream.next().now_or_never() {
+                    Some(Some(next)) => Some(next?),
+                    _ => None,
+                };
             }
         } else {
-            // Ambient/loading tick: advance blink + wall-clock border
-            // animation and redraw. Loading ticks faster (wake=33ms).
+            // Timer wake: advance blink + wall-clock border and redraw.
             app.session.loading_tick = app.session.loading_tick.wrapping_add(1);
             dirty = true;
         }
