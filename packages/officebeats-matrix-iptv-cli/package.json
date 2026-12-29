@@ -16,6 +16,6 @@
   "author": "Beats",
   "license": "MIT",
   "dependencies": {
-    "matrix-iptv": "4.3.23"
+    "matrix-iptv": "4.3.24"
   }
 }
