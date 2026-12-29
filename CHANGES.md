@@ -1,5 +1,9 @@
 # IPTV App Changes Summary
 
+## v4.3.25
+
+- Release pipeline is GitHub-only: the legacy npm publish job was removed, so a release needs just the version tag and no registry secrets.
+
 ## Unreleased (search)
 
 - Typeahead jump: typing letters moves the selection to the best match (exact > prefix > substring > multi-word) instead of filtering. Reserved navigation keys never start it; a keystroke that matches nothing is dropped; the buffer clears after ~1s idle or Esc. The header shows the live buffer with its scope.

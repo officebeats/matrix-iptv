@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Matrix IPTV CLI is a Rust TUI application for browsing and playing IPTV streams (Live TV, Movies, Series) via Xtream API providers. Built with Ratatui + Crossterm, async Tokio runtime, distributed via NPM (`@officebeats/matrix-iptv-cli`) with pre-built binaries for Windows, Linux, and macOS.
+Matrix IPTV CLI is a Rust TUI application for browsing and playing IPTV streams (Live TV, Movies, Series) via Xtream API providers, with M3U playlist support. Built with Ratatui + Crossterm, async Tokio runtime, distributed via GitHub Releases with pre-built binaries for Windows, Linux, and macOS (npm packages are legacy and no longer published).
 
 ## Build & Development Commands
 
@@ -95,7 +95,7 @@ Integration tests in `tests/`: `frontend_screens_test.rs` (Ratatui `TestBackend`
 
 ## Deployment
 
-CI/CD via `.github/workflows/release.yml`: manual `workflow_dispatch` with tag name input → builds release binaries on Windows/Linux/macOS → creates GitHub Release → publishes to NPM. The NPM package (`bin/cli.js`) handles binary selection per platform and auto-update checks.
+CI/CD via `.github/workflows/release.yml`: manual `workflow_dispatch` with a single tag name input → builds release binaries on Windows/Linux/macOS → verifies each binary → creates the tag and publishes the GitHub Release with all three assets. No secrets required. Release steps: `npm run release:update -- <version>`, commit + push to `main`, tag `v<version>`, dispatch the workflow with `tag_name=v<version>`. The legacy NPM package (`bin/cli.js`) handles binary selection per platform and auto-update checks for old npm installs.
 
 ## Multi-Agent Development Process
 

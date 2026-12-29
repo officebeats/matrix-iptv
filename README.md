@@ -90,25 +90,25 @@ global `matrix-iptv` command.
 
 ### **Maintainer Release Command**
 
-Bump the Rust and npm versions, then review, commit, and push the release
-commit to `main`:
+Releases are GitHub-only (Linux, macOS, and Windows binaries ship together;
+npm is legacy and no longer published). Bump the versions, then review,
+commit, and push the release commit to `main`:
 
 ```bash
-npm run release:update -- 4.3.19
+npm run release:update -- 4.3.25
 ```
 
-Run **Release Build** from `main` in GitHub Actions with `tag_name=v4.3.19`,
+Run **Release Build** from `main` in GitHub Actions with `tag_name=v4.3.25`,
 or dispatch it with the GitHub CLI:
 
 ```bash
-gh workflow run release.yml --ref main -f tag_name=v4.3.19
+gh workflow run release.yml --ref main -f tag_name=v4.3.25
 ```
 
-Do not push a tag first. The workflow tests the version of each Linux, macOS,
-and Windows binary before creating the tag and publishing all three together.
-On a build or upload failure, use **Re-run failed jobs** to keep the artifacts
-from successful builds. Leave `publish_npm` off unless you also need the legacy
-npm packages.
+Do not push a tag first. The workflow verifies the versions, builds all three
+platform binaries, checks each one, then creates the tag and publishes them
+together. On a build or upload failure, use **Re-run failed jobs** to keep the
+artifacts from successful builds.
 
 ---
 
@@ -128,7 +128,7 @@ matrix-iptv
 
 - **🛡️ Multi-Select Playlist Modes**: Combine optimizations like **'Merica**, **Sports**, and **All-English** in real-time.
 - **⚡ Instant Response**: Built in Rust for maximum performance. Navigate tens of thousands of channels with zero lag.
-- **📡 Xtream API Native**: Strictly optimized for **Xtream API** providers (support for M3U is not planned at this time).
+- **📡 Xtream API Native + M3U**: Optimized for **Xtream API** providers, with explicit **M3U playlist** support (full playlist URL, no username/password needed).
 - **🔎 Global Search**: Press **`Ctrl`+`Space`** (displayed as `🔎🌐 Ctrl+Space`) to search across Live TV, Movies, and Series content instantly. Results are limited to 100 items total (channels, movies, and series combined).
 - **📁 Unified Navigation**: "All" views for Channels, Movies, and Series allow for rapid browsing without digging into categories. Use **Tab** to switch between categories and streams, **Left/Right** arrows to navigate panes. Use **Tab** to switch between categories and streams, **Left/Right** arrows to navigate panes.
 - **🎨 Color-Coded UX**: Rebuilt footer with screen-aware hints and color coding.
