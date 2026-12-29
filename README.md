@@ -105,10 +105,11 @@ or dispatch it with the GitHub CLI:
 gh workflow run release.yml --ref main -f tag_name=v4.3.25
 ```
 
-Do not push a tag first. The workflow verifies the versions, builds all three
-platform binaries, checks each one, then creates the tag and publishes them
-together. On a build or upload failure, use **Re-run failed jobs** to keep the
-artifacts from successful builds.
+Do not push a tag first. The workflow verifies the versions, cross-compiles all
+three platform binaries on a single Ubuntu runner, checks each one, then creates
+the tag and publishes them together (typically ~5 minutes, no macOS/Windows
+queue waits). On a build or upload failure, use **Re-run failed jobs** to keep
+the artifacts from successful builds.
 
 ---
 
