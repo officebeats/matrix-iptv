@@ -124,6 +124,17 @@ pub fn render_home(f: &mut Frame, app: &mut App, area: Rect) {
             ListItem::new(Line::from(spans))
         })
         .collect();
+    let mut accounts = accounts;
+    accounts.push(ListItem::new(Line::from(vec![
+        Span::styled("  ", Style::default()),
+        Span::styled(
+            "+ add playlist",
+            Style::default()
+                .fg(MATRIX_GREEN)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  (n)", Style::default().fg(TEXT_DIM)),
+    ])));
 
     app.area_accounts = content_layout[0];
 
@@ -232,6 +243,16 @@ pub fn render_home(f: &mut Frame, app: &mut App, area: Rect) {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(" to connect", Style::default().fg(TEXT_SECONDARY)),
+            ]),
+            Line::from(vec![
+                Span::styled("  Press ", Style::default().fg(TEXT_SECONDARY)),
+                Span::styled(
+                    "n",
+                    Style::default()
+                        .fg(MATRIX_GREEN)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" to add another playlist/account", Style::default().fg(TEXT_SECONDARY)),
             ]),
             Line::from(""),
             Line::from(vec![

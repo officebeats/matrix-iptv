@@ -89,6 +89,41 @@ fn render_frame_text(app: &mut App) -> String {
     text
 }
 
+#[test]
+fn home_add_account_and_m3u_options_are_visible() {
+    let mut app = App::new();
+    app.config.accounts.push(matrix_iptv_lib::config::Account {
+        name: "Playlist".to_string(),
+        base_url: "http://example.invalid/list.m3u".to_string(),
+        username: String::new(),
+        password: String::new(),
+        account_type: matrix_iptv_lib::config::AccountType::M3uUrl,
+        epg_url: None,
+        last_refreshed: None,
+        total_channels: None,
+        total_movies: None,
+        total_series: None,
+        server_timezone: None,
+        hidden_categories: Default::default(),
+        category_sort_order: Default::default(),
+    });
+
+    let home_text = render_frame_text(&mut app);
+    assert!(home_text.contains("add another playlist/account"));
+    assert!(home_text.contains("+ add playlist"));
+
+    app.current_screen = CurrentScreen::Login;
+    app.input_mode = matrix_iptv_lib::app::InputMode::Editing;
+    let login_text = render_frame_text(&mut app);
+    assert!(login_text.contains("M3U: full URL; leave username/password blank"));
+    assert!(login_text.contains("playlist type"));
+
+    app.login_account_type = matrix_iptv_lib::config::AccountType::M3uUrl;
+    let m3u_text = render_frame_text(&mut app);
+    assert!(m3u_text.contains("playlist url (.m3u/.m3u8)"));
+    assert!(m3u_text.contains("M3U playlist"));
+}
+
 fn render_streams_pane_text(app: &mut App) -> String {
     let backend = TestBackend::new(160, 16);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -773,8 +808,8 @@ fn test_sports_now_playing_shows_clock_score_and_removes_health_column() {
         output
     );
     assert!(
-        output.contains("DET 64-51 ORL"),
-        "sports now-playing column should show the compact score:\n{}",
+        output.contains("Detroit Pistons [64] vs [51] Orlando Magic"),
+        "sports channel cell should show the teams and score:\n{}",
         output
     );
     assert!(

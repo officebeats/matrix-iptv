@@ -103,9 +103,10 @@ pub enum InputMode {
     Editing,
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Clone, Copy, Debug)]
 pub enum LoginField {
     Name,
+    PlaylistType,
     Url,
     Username,
     Password,
@@ -141,6 +142,7 @@ pub struct App {
 
     // Login Form
     pub login_field_focus: LoginField,
+    pub login_account_type: crate::config::AccountType,
     pub input_name: Input,
     pub input_url: Input,
     pub input_username: Input,
@@ -433,6 +435,7 @@ impl App {
             account_list_state,
 
             login_field_focus: LoginField::Name,
+            login_account_type: crate::config::AccountType::Xtream,
             input_name: Input::default(),
             input_url: Input::default(),
             input_username: Input::default(),
@@ -1140,10 +1143,65 @@ impl App {
         (area.height.saturating_sub(2) as usize).max(1)
     }
 
+    pub fn is_add_account_row(&self) -> bool {
+        self.session.selected_account_index >= self.config.accounts.len()
+    }
+
+    pub fn start_new_account(&mut self) {
+        self.input_name = Input::default();
+        self.input_url = Input::default();
+        self.input_username = Input::default();
+        self.input_password = Input::default();
+        self.input_epg_url = Input::default();
+        self.input_server_timezone = Input::default();
+        self.editing_account_index = None;
+        self.login_account_type = crate::config::AccountType::Xtream;
+        self.login_field_focus = LoginField::Name;
+        self.login_error = None;
+        self.previous_screen = Some(CurrentScreen::Home);
+        self.current_screen = CurrentScreen::Login;
+        self.input_mode = InputMode::Editing;
+    }
+
+    pub fn toggle_login_account_type(&mut self) {
+        self.login_account_type = match self.login_account_type {
+            crate::config::AccountType::M3uUrl => crate::config::AccountType::Xtream,
+            crate::config::AccountType::Xtream => crate::config::AccountType::M3uUrl,
+        };
+    }
+
+    pub fn advance_login_field(&mut self) {
+        use crate::config::AccountType;
+        let m3u = self.login_account_type == AccountType::M3uUrl;
+        self.login_field_focus = match self.login_field_focus {
+            LoginField::Name => LoginField::PlaylistType,
+            LoginField::PlaylistType => LoginField::Url,
+            LoginField::Url if m3u => LoginField::EpgUrl,
+            LoginField::Url => LoginField::Username,
+            LoginField::Username => LoginField::Password,
+            LoginField::Password => LoginField::EpgUrl,
+            LoginField::EpgUrl => LoginField::Name,
+        };
+    }
+
+    pub fn retreat_login_field(&mut self) {
+        use crate::config::AccountType;
+        let m3u = self.login_account_type == AccountType::M3uUrl;
+        self.login_field_focus = match self.login_field_focus {
+            LoginField::Name => LoginField::EpgUrl,
+            LoginField::PlaylistType => LoginField::Name,
+            LoginField::Url => LoginField::PlaylistType,
+            LoginField::Username => LoginField::Url,
+            LoginField::Password => LoginField::Username,
+            LoginField::EpgUrl if m3u => LoginField::Url,
+            LoginField::EpgUrl => LoginField::Password,
+        };
+    }
+
     pub fn next_account(&mut self) {
         let prev = self.session.selected_account_index;
         Self::navigate_list(
-            self.config.accounts.len(),
+            self.config.accounts.len() + 1,
             &mut self.session.selected_account_index,
             &mut self.account_list_state,
             true,
@@ -1158,7 +1216,7 @@ impl App {
     pub fn previous_account(&mut self) {
         let prev = self.session.selected_account_index;
         Self::navigate_list(
-            self.config.accounts.len(),
+            self.config.accounts.len() + 1,
             &mut self.session.selected_account_index,
             &mut self.account_list_state,
             false,
@@ -2355,12 +2413,19 @@ impl App {
                 final_url.pop();
             }
 
+            let m3u = self.login_account_type == crate::config::AccountType::M3uUrl
+                || Self::is_m3u_url(&final_url, &user, &pass);
+            let (user, pass) = if m3u {
+                (String::new(), String::new())
+            } else {
+                (user.clone(), pass.clone())
+            };
             let acc = Account {
                 name,
                 base_url: final_url.clone(),
-                username: user.clone(),
-                password: pass.clone(),
-                account_type: if Self::is_m3u_url(&final_url, &user, &pass) {
+                username: user,
+                password: pass,
+                account_type: if m3u {
                     crate::config::AccountType::M3uUrl
                 } else {
                     crate::config::AccountType::Xtream
@@ -2390,6 +2455,8 @@ impl App {
         self.input_epg_url = Input::default();
         self.input_server_timezone = Input::default();
         self.editing_account_index = None;
+        self.login_account_type = crate::config::AccountType::Xtream;
+        self.login_field_focus = LoginField::Name;
         self.login_error = None;
     }
 
@@ -2743,6 +2810,55 @@ mod tests {
             kind: KeyEventKind::Press,
             state: KeyEventState::empty(),
         }
+    }
+
+    #[test]
+    fn add_row_is_selected_past_last_account() {
+        let mut app = App::new();
+        app.config.accounts.push(crate::config::Account {
+            name: "Test".to_string(),
+            base_url: "http://test".to_string(),
+            username: "u".to_string(),
+            password: "p".to_string(),
+            epg_url: None,
+            last_refreshed: None,
+            total_channels: None,
+            total_movies: None,
+            total_series: None,
+            server_timezone: None,
+            account_type: Default::default(),
+            hidden_categories: std::collections::HashSet::new(),
+            category_sort_order: crate::config::CategorySortOrder::Default,
+        });
+        app.session.selected_account_index = 1;
+        assert!(app.is_add_account_row());
+        app.session.selected_account_index = 0;
+        assert!(!app.is_add_account_row());
+    }
+
+    #[test]
+    fn m3u_mode_skips_username_and_password_fields() {
+        let mut app = App::new();
+        app.login_account_type = crate::config::AccountType::M3uUrl;
+        app.login_field_focus = LoginField::Url;
+        app.advance_login_field();
+        assert_eq!(app.login_field_focus, LoginField::EpgUrl);
+        app.retreat_login_field();
+        assert_eq!(app.login_field_focus, LoginField::Url);
+    }
+
+    #[test]
+    fn m3u_playlist_url_without_credentials_is_detected() {
+        assert!(App::is_m3u_url(
+            "https://example.invalid/playlist.m3u8",
+            "",
+            ""
+        ));
+        assert!(!App::is_m3u_url(
+            "https://example.invalid/xtream",
+            "user",
+            "pass"
+        ));
     }
 
     #[test]

@@ -30,7 +30,7 @@ pub fn handle_mouse_event(app: &mut App, mouse: MouseEvent, tx: &mpsc::Sender<As
                         && y < app.area_accounts.y + app.area_accounts.height
                     {
                         let row = (y - app.area_accounts.y - 1) as usize;
-                        if row < app.config.accounts.len() {
+                        if row <= app.config.accounts.len() {
                             app.session.selected_account_index = row;
                             app.account_list_state.select(Some(row));
                         }

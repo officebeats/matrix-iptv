@@ -1,4 +1,5 @@
 use crate::app::{App, InputMode, LoginField, SettingsState};
+use crate::config::AccountType;
 use crate::state::ContentType;
 use crate::ui::colors::{MATRIX_GREEN, SOFT_GREEN, TEXT_DIM, TEXT_PRIMARY, TEXT_SECONDARY};
 use ratatui::{
@@ -31,15 +32,19 @@ pub fn render_login(f: &mut Frame, app: &App, area: Rect) {
     ]));
     f.render_widget(title_widget, title_area);
 
-    let constraints = vec![
+    let is_m3u = app.login_account_type == AccountType::M3uUrl;
+    let mut constraints = vec![
         Constraint::Length(3), // Name (label + value + gap)
+        Constraint::Length(3), // Playlist type
         Constraint::Length(3), // URL
-        Constraint::Length(3), // User
-        Constraint::Length(3), // Pass
-        Constraint::Length(3), // EPG
-        Constraint::Length(2), // Footer hints
-        Constraint::Min(1),    // Error
     ];
+    if !is_m3u {
+        constraints.push(Constraint::Length(3)); // User
+        constraints.push(Constraint::Length(3)); // Pass
+    }
+    constraints.push(Constraint::Length(3)); // EPG
+    constraints.push(Constraint::Length(3)); // Footer hints
+    constraints.push(Constraint::Min(1)); // Error
 
     let form_area = Rect {
         x: area.x,
@@ -71,9 +76,31 @@ pub fn render_login(f: &mut Frame, app: &App, area: Rect) {
     );
     current_chunk += 1;
 
+    let type_value = match app.login_account_type {
+        AccountType::M3uUrl => "M3U playlist  [space] switch to Xtream",
+        AccountType::Xtream => "Xtream login  [space] switch to M3U",
+    };
     f.render_widget(
         render_input(
-            "server url",
+            "playlist type",
+            type_value,
+            matches!(active, LoginField::PlaylistType),
+            false,
+            0,
+            app.session.loading_tick,
+        ),
+        chunks[current_chunk],
+    );
+    current_chunk += 1;
+
+    let url_label = if is_m3u {
+        "playlist url (.m3u/.m3u8)"
+    } else {
+        "server url"
+    };
+    f.render_widget(
+        render_input(
+            url_label,
             app.input_url.value(),
             matches!(active, LoginField::Url),
             mode,
@@ -84,32 +111,34 @@ pub fn render_login(f: &mut Frame, app: &App, area: Rect) {
     );
     current_chunk += 1;
 
-    f.render_widget(
-        render_input(
-            "username",
-            app.input_username.value(),
-            matches!(active, LoginField::Username),
-            mode,
-            app.input_username.visual_cursor(),
-            app.session.loading_tick,
-        ),
-        chunks[current_chunk],
-    );
-    current_chunk += 1;
+    if !is_m3u {
+        f.render_widget(
+            render_input(
+                "username",
+                app.input_username.value(),
+                matches!(active, LoginField::Username),
+                mode,
+                app.input_username.visual_cursor(),
+                app.session.loading_tick,
+            ),
+            chunks[current_chunk],
+        );
+        current_chunk += 1;
 
-    let mask: String = app.input_password.value().chars().map(|_| '*').collect();
-    f.render_widget(
-        render_input(
-            "password",
-            &mask,
-            matches!(active, LoginField::Password),
-            mode,
-            app.input_password.visual_cursor(),
-            app.session.loading_tick,
-        ),
-        chunks[current_chunk],
-    );
-    current_chunk += 1;
+        let mask: String = app.input_password.value().chars().map(|_| '*').collect();
+        f.render_widget(
+            render_input(
+                "password",
+                &mask,
+                matches!(active, LoginField::Password),
+                mode,
+                app.input_password.visual_cursor(),
+                app.session.loading_tick,
+            ),
+            chunks[current_chunk],
+        );
+        current_chunk += 1;
+    }
 
     f.render_widget(
         render_input(
@@ -128,10 +157,12 @@ pub fn render_login(f: &mut Frame, app: &App, area: Rect) {
     let key_style = Style::default().fg(MATRIX_GREEN);
     let label_style = Style::default().fg(TEXT_SECONDARY);
 
-    let hints = if mode {
+    let key_hints = if mode {
         Line::from(vec![
             Span::styled("tab", key_style),
             Span::styled(" next  ", label_style),
+            Span::styled("space", key_style),
+            Span::styled(" type  ", label_style),
             Span::styled("enter", key_style),
             Span::styled(" submit  ", label_style),
             Span::styled("esc", key_style),
@@ -141,12 +172,21 @@ pub fn render_login(f: &mut Frame, app: &App, area: Rect) {
         Line::from(vec![
             Span::styled("↑↓", key_style),
             Span::styled(" navigate  ", label_style),
+            Span::styled("space", key_style),
+            Span::styled(" type  ", label_style),
             Span::styled("enter", key_style),
             Span::styled(" edit  ", label_style),
             Span::styled("esc", key_style),
             Span::styled(" back", label_style),
         ])
     };
+    let hints = vec![
+        key_hints,
+        Line::from(Span::styled(
+            "M3U: full URL; leave username/password blank",
+            label_style,
+        )),
+    ];
     let hints_para = Paragraph::new(hints).alignment(Alignment::Center);
     f.render_widget(hints_para, chunks[hints_chunk]);
 

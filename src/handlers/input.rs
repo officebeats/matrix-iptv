@@ -57,6 +57,27 @@ fn start_playback(
     });
 }
 
+pub fn handle_paste(app: &mut App, text: &str) {
+    if app.current_screen != CurrentScreen::Login || app.input_mode != InputMode::Editing {
+        return;
+    }
+
+    if app.login_field_focus == LoginField::PlaylistType {
+        return;
+    }
+    let text = text.trim_matches(['\r', '\n']);
+    let field = match app.login_field_focus {
+        LoginField::Name => &mut app.input_name,
+        LoginField::PlaylistType => return,
+        LoginField::Url => &mut app.input_url,
+        LoginField::Username => &mut app.input_username,
+        LoginField::Password => &mut app.input_password,
+        LoginField::EpgUrl => &mut app.input_epg_url,
+    };
+    let value = field.value().to_owned();
+    *field = tui_input::Input::new(format!("{value}{text}"));
+}
+
 pub async fn handle_key_event(
     app: &mut App,
     key: KeyEvent,
@@ -465,19 +486,10 @@ pub async fn handle_key_event(
         CurrentScreen::Home => {
             match key.code {
                 KeyCode::Char('n') => {
-                    app.current_screen = CurrentScreen::Login;
-                    app.previous_screen = Some(CurrentScreen::Home);
-                    app.input_name = tui_input::Input::default();
-                    app.input_url = tui_input::Input::default();
-                    app.input_username = tui_input::Input::default();
-                    app.input_password = tui_input::Input::default();
-                    app.input_epg_url = tui_input::Input::default();
-                    app.login_error = None;
-                    app.editing_account_index = None;
-                    app.input_mode = InputMode::Editing; // Auto-start in editing mode
+                    app.start_new_account();
                 }
                 KeyCode::Char('e') => {
-                    if !app.config.accounts.is_empty() {
+                    if !app.config.accounts.is_empty() && !app.is_add_account_row() {
                         app.editing_account_index = Some(app.session.selected_account_index);
                         let acc = &app.config.accounts[app.session.selected_account_index];
                         app.input_name = tui_input::Input::new(acc.name.clone());
@@ -486,6 +498,7 @@ pub async fn handle_key_event(
                         app.input_password = tui_input::Input::new(acc.password.clone());
                         app.input_epg_url =
                             tui_input::Input::new(acc.epg_url.clone().unwrap_or_default());
+                        app.login_account_type = acc.account_type;
 
                         app.current_screen = CurrentScreen::Login;
                         app.previous_screen = Some(CurrentScreen::Home);
@@ -493,7 +506,7 @@ pub async fn handle_key_event(
                     }
                 }
                 KeyCode::Char('d') => {
-                    if !app.config.accounts.is_empty() {
+                    if !app.config.accounts.is_empty() && !app.is_add_account_row() {
                         // Invalidate cache for the account being deleted
                         if let Some(account) =
                             app.config.accounts.get(app.session.selected_account_index)
@@ -502,16 +515,12 @@ pub async fn handle_key_event(
                         }
                         app.config
                             .remove_account(app.session.selected_account_index);
-                        if app.session.selected_account_index >= app.config.accounts.len()
-                            && !app.config.accounts.is_empty()
-                        {
-                            app.session.selected_account_index = app.config.accounts.len() - 1;
-                            app.account_list_state
-                                .select(Some(app.session.selected_account_index));
-                        } else if app.config.accounts.is_empty() {
-                            app.session.selected_account_index = 0;
-                            app.account_list_state.select(None);
-                        }
+                        app.session.selected_account_index = app
+                            .session
+                            .selected_account_index
+                            .min(app.config.accounts.len());
+                        app.account_list_state
+                            .select(Some(app.session.selected_account_index));
                     }
                 }
                 KeyCode::Char('x') => app.current_screen = CurrentScreen::Settings,
@@ -537,7 +546,9 @@ pub async fn handle_key_event(
                     app.guide_scroll = 0;
                 }
                 KeyCode::Enter => {
-                    if !app.config.accounts.is_empty() {
+                    if app.is_add_account_row() {
+                        app.start_new_account();
+                    } else if !app.config.accounts.is_empty() {
                         // If we already have an active session for this account, reuse it
                         // instead of re-authenticating (avoids provider rate-limiting / 503s)
                         if app.session.current_client.is_some() && !app.all_categories.is_empty() {
@@ -890,29 +901,27 @@ pub async fn handle_key_event(
                                 }
                             }
                             KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => {
-                                app.login_field_focus = match app.login_field_focus {
-                                    LoginField::Name => LoginField::Url,
-                                    LoginField::Url => LoginField::Username,
-                                    LoginField::Username => LoginField::Password,
-                                    LoginField::Password => LoginField::EpgUrl,
-                                    LoginField::EpgUrl => LoginField::Name,
-                                };
+                                app.advance_login_field();
                             }
                             KeyCode::Char('k') | KeyCode::Up => {
-                                app.login_field_focus = match app.login_field_focus {
-                                    LoginField::Name => LoginField::EpgUrl,
-                                    LoginField::Url => LoginField::Name,
-                                    LoginField::Username => LoginField::Url,
-                                    LoginField::Password => LoginField::Username,
-                                    LoginField::EpgUrl => LoginField::Password,
-                                };
+                                app.retreat_login_field();
                             }
                             KeyCode::Left
                             | KeyCode::Right
                             | KeyCode::Char(' ')
                             | KeyCode::Char('h')
-                            | KeyCode::Char('l') => {}
-                            KeyCode::Enter => app.toggle_input_mode(),
+                            | KeyCode::Char('l') => {
+                                if app.login_field_focus == LoginField::PlaylistType {
+                                    app.toggle_login_account_type();
+                                }
+                            }
+                            KeyCode::Enter => {
+                                if app.login_field_focus == LoginField::PlaylistType {
+                                    app.toggle_login_account_type();
+                                } else {
+                                    app.toggle_input_mode();
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -937,27 +946,17 @@ pub async fn handle_key_event(
                             }
                             KeyCode::Tab => {
                                 // Move to next field without leaving editing mode
-                                app.login_field_focus = match app.login_field_focus {
-                                    LoginField::Name => LoginField::Url,
-                                    LoginField::Url => LoginField::Username,
-                                    LoginField::Username => LoginField::Password,
-                                    LoginField::Password => LoginField::EpgUrl,
-                                    LoginField::EpgUrl => LoginField::Name,
-                                };
+                                app.advance_login_field();
                             }
                             KeyCode::BackTab => {
                                 // Move to previous field
-                                app.login_field_focus = match app.login_field_focus {
-                                    LoginField::Name => LoginField::EpgUrl,
-                                    LoginField::Url => LoginField::Name,
-                                    LoginField::Username => LoginField::Url,
-                                    LoginField::Password => LoginField::Username,
-                                    LoginField::EpgUrl => LoginField::Password,
-                                };
+                                app.retreat_login_field();
                             }
                             KeyCode::Enter => {
                                 // On Enter from last field, submit the form
-                                if app.login_field_focus == LoginField::EpgUrl {
+                                if app.login_field_focus == LoginField::PlaylistType {
+                                    app.toggle_login_account_type();
+                                } else if app.login_field_focus == LoginField::EpgUrl {
                                     let name = app.input_name.value().to_string();
                                     let url = app.input_url.value().to_string();
                                     let user = app.input_username.value().to_string();
@@ -966,12 +965,19 @@ pub async fn handle_key_event(
                                     let epg_opt = if epg.is_empty() { None } else { Some(epg) };
 
                                     if !name.is_empty() && !url.is_empty() {
-                                        let detected_type =
-                                            if crate::app::App::is_m3u_url(&url, &user, &pass) {
-                                                crate::config::AccountType::M3uUrl
-                                            } else {
-                                                crate::config::AccountType::Xtream
-                                            };
+                                        let m3u = app.login_account_type
+                                            == crate::config::AccountType::M3uUrl
+                                            || crate::app::App::is_m3u_url(&url, &user, &pass);
+                                        let (user, pass) = if m3u {
+                                            (String::new(), String::new())
+                                        } else {
+                                            (user, pass)
+                                        };
+                                        let detected_type = if m3u {
+                                            crate::config::AccountType::M3uUrl
+                                        } else {
+                                            crate::config::AccountType::Xtream
+                                        };
                                         let acc = Account {
                                             name,
                                             base_url: url,
@@ -1009,19 +1015,16 @@ pub async fn handle_key_event(
                                         app.input_epg_url = tui_input::Input::default();
                                         app.login_error = None;
                                         app.editing_account_index = None;
+                                        app.login_account_type =
+                                            crate::config::AccountType::Xtream;
+                                        app.login_field_focus = LoginField::Name;
                                         app.input_mode = InputMode::Normal;
                                     } else {
                                         app.login_error = Some("Name and URL required".to_string());
                                     }
                                 } else {
                                     // Move to next field on Enter
-                                    app.login_field_focus = match app.login_field_focus {
-                                        LoginField::Name => LoginField::Url,
-                                        LoginField::Url => LoginField::Username,
-                                        LoginField::Username => LoginField::Password,
-                                        LoginField::Password => LoginField::EpgUrl,
-                                        LoginField::EpgUrl => LoginField::Name,
-                                    };
+                                    app.advance_login_field();
                                 }
                             }
                             _ => {
@@ -1035,6 +1038,7 @@ pub async fn handle_key_event(
                                             if let Ok(text) = clipboard.get_text() {
                                                 // Paste into the currently focused field
                                                 match app.login_field_focus {
+                                                    LoginField::PlaylistType => {}
                                                     LoginField::Name => {
                                                         let current =
                                                             app.input_name.value().to_string();
@@ -1069,11 +1073,23 @@ pub async fn handle_key_event(
                                             }
                                         }
                                     }
+                                } else if app.login_field_focus == LoginField::PlaylistType {
+                                    match key.code {
+                                        KeyCode::Left
+                                        | KeyCode::Right
+                                        | KeyCode::Char(' ')
+                                        | KeyCode::Char('h')
+                                        | KeyCode::Char('l') => {
+                                            app.toggle_login_account_type();
+                                        }
+                                        _ => {}
+                                    }
                                 } else {
                                     match app.login_field_focus {
                                         LoginField::Name => {
                                             app.input_name.handle_event(&Event::Key(key));
                                         }
+                                        LoginField::PlaylistType => {}
                                         LoginField::Url => {
                                             app.input_url.handle_event(&Event::Key(key));
                                         }
@@ -2559,6 +2575,7 @@ pub async fn handle_key_event(
                         app.editing_account_index = None; // None = adding new
                         app.previous_screen = Some(CurrentScreen::Settings);
                         app.current_screen = CurrentScreen::Login;
+                        app.login_account_type = crate::config::AccountType::Xtream;
                         app.login_field_focus = LoginField::Name;
                         app.input_mode = InputMode::Normal; // Start in navigation mode
                         app.login_error = None;
@@ -2579,6 +2596,7 @@ pub async fn handle_key_event(
                                 account.server_timezone.clone().unwrap_or_default(),
                             );
                             app.editing_account_index = Some(app.session.selected_account_index);
+                            app.login_account_type = account.account_type;
                             app.previous_screen = Some(CurrentScreen::Settings); // Return to Settings on Esc
                             app.current_screen = CurrentScreen::Login;
                             app.login_field_focus = LoginField::Name;
@@ -3267,4 +3285,21 @@ pub async fn handle_key_event(
         _ => {}
     }
     Ok(InputResult::Continue)
+}
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+
+    #[test]
+    fn bracketed_paste_goes_to_focused_login_field() {
+        let mut app = App::new();
+        app.current_screen = CurrentScreen::Login;
+        app.input_mode = InputMode::Editing;
+        app.login_field_focus = LoginField::Password;
+        app.input_password = tui_input::Input::new("old".to_string());
+
+        handle_paste(&mut app, "new\r\n");
+
+        assert_eq!(app.input_password.value(), "oldnew");
+    }
 }
