@@ -1,0 +1,26 @@
+name: Keep release cache warm
+
+# GitHub evicts Actions caches after 7 days of disuse, which turns the next
+# release build cold (~15 min). This weekly check keeps the shared
+# distribution cache warm so releases start warm (~5 min).
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  warm:
+    name: Warm ubuntu release cache
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: main
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: distribution
+      - name: Warm release dependencies
+        run: cargo check --release --locked --bin matrix-iptv
