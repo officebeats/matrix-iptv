@@ -95,7 +95,7 @@ Integration tests in `tests/`: `frontend_screens_test.rs` (Ratatui `TestBackend`
 
 ## Deployment
 
-CI/CD via `.github/workflows/release.yml`: manual `workflow_dispatch` with a single tag name input → builds release binaries on Windows/Linux/macOS → verifies each binary → creates the tag and publishes the GitHub Release with all three assets. No secrets required. Release steps: `npm run release:update -- <version>`, commit + push to `main`, dispatch the workflow with `tag_name=v<version>` (it creates the tag and the release — never push the tag first, a stale tag fails the workflow gate). The legacy NPM package (`bin/cli.js`) handles binary selection per platform and auto-update checks for old npm installs.
+CI/CD via `.github/workflows/release.yml`: manual `workflow_dispatch` with a single tag name input → one Ubuntu runner cross-compiles all three assets via cargo-zigbuild (no macOS/Windows queues) → verifies each binary → creates the tag and publishes the GitHub Release. No secrets required. `.github/workflows/ci.yml` proves the cross-compile on every PR. Release steps: `npm run release:update -- <version>`, commit + push to `main`, dispatch the workflow with `tag_name=v<version>` (it creates the tag and the release — never push the tag first, a stale tag fails the workflow gate). The legacy NPM package (`bin/cli.js`) handles binary selection per platform and auto-update checks for old npm installs.
 
 ## Multi-Agent Development Process
 

@@ -1,0 +1,55 @@
+name: CI cross-build check
+
+# Proves the release builds on every PR without cutting a release:
+# native Linux plus Windows via the official Microsoft SDK (xwin).
+# macOS still builds on its native runner at release time.
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  cross-check:
+    name: Check ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            builder: cargo
+          - target: x86_64-pc-windows-msvc
+            builder: xwin
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: distribution
+      - name: Restore cargo-xwin
+        if: matrix.builder == 'xwin'
+        id: xwin-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-xwin
+            ~/.xwin
+          key: cargo-xwin-v1
+      - name: Install cargo-xwin
+        if: matrix.builder == 'xwin' && steps.xwin-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-xwin
+      - name: Install LLVM archiver for ring
+        if: matrix.builder == 'xwin'
+        run: sudo apt-get update -y && sudo apt-get install -y llvm
+      - name: Compile target
+        run: |
+          if [[ "${{ matrix.builder }}" == "xwin" ]]; then
+            cargo xwin build --release --locked --bin matrix-iptv --target ${{ matrix.target }}
+          else
+            cargo build --release --locked --bin matrix-iptv --target ${{ matrix.target }}
+          fi

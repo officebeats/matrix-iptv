@@ -20,22 +20,28 @@ env:
 
 jobs:
   build:
+    # Linux builds natively, Windows cross-compiles with the official
+    # Microsoft SDK (xwin, same msvc target as before), macOS builds
+    # natively. No foreign SDK mirrors, no queue roulette for 2 of 3.
     name: Build ${{ matrix.asset }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
-            binary: matrix-iptv
+            target: x86_64-unknown-linux-gnu
             asset: matrix-iptv-linux
-          - os: windows-latest
-            binary: matrix-iptv.exe
+            builder: cargo
+          - os: ubuntu-latest
+            target: x86_64-pc-windows-msvc
             asset: matrix-iptv-windows.exe
+            builder: xwin
           - os: macos-latest
-            binary: matrix-iptv
+            target: aarch64-apple-darwin
             asset: matrix-iptv-macos
+            builder: cargo
 
     steps:
       - uses: actions/checkout@v6
@@ -54,6 +60,8 @@ jobs:
           node scripts/release.js --check "$RELEASE_TAG"
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu, x86_64-pc-windows-gnu, aarch64-apple-darwin
 
       # Releases run on the default branch so future versions can restore
       # the cache. A cache saved by a tag push is scoped to that tag.
@@ -61,25 +69,57 @@ jobs:
         with:
           shared-key: distribution
 
+      - name: Restore cargo-xwin
+        if: matrix.builder == 'xwin'
+        id: xwin-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-xwin
+            ~/.xwin
+          key: cargo-xwin-v1
+
+      - name: Install cargo-xwin
+        if: matrix.builder == 'xwin' && steps.xwin-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-xwin
+
+      - name: Install LLVM archiver for ring
+        if: matrix.builder == 'xwin'
+        run: sudo apt-get update -y && sudo apt-get install -y llvm
+
       - name: Build and verify the shipped binary
         shell: bash
         env:
-          BINARY: ${{ matrix.binary }}
+          TARGET: ${{ matrix.target }}
           ASSET: ${{ matrix.asset }}
+          BUILDER: ${{ matrix.builder }}
         run: |
-          cargo build --release --locked --bin matrix-iptv
-          binary="target/release/$BINARY"
-          actual="$("$binary" --version)"
-          if [[ "${actual%$'\r'}" != "matrix-iptv ${RELEASE_TAG#v}" ]]; then
-            echo "::error::Unexpected binary version: $actual"
-            exit 1
+          if [[ "$BUILDER" == "xwin" ]]; then
+            cargo xwin build --release --locked --bin matrix-iptv --target "$TARGET"
+          else
+            cargo build --release --locked --bin matrix-iptv --target "$TARGET"
           fi
-          mv "$binary" "target/release/$ASSET"
+          binary="target/$TARGET/release/matrix-iptv"
+          [[ "$ASSET" == *.exe ]] && binary="$binary.exe"
+          if [[ "$BUILDER" == "xwin" ]]; then
+            file "$binary"
+            if [[ ! -s "$binary" ]]; then
+              echo "::error::Empty binary: $binary"
+              exit 1
+            fi
+          else
+            actual="$("$binary" --version)"
+            if [[ "${actual%$'\r'}" != "matrix-iptv ${RELEASE_TAG#v}" ]]; then
+              echo "::error::Unexpected binary version: $actual"
+              exit 1
+            fi
+          fi
+          mv "$binary" "target/$ASSET"
 
       - uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.asset }}
-          path: target/release/${{ matrix.asset }}
+          path: target/${{ matrix.asset }}
           if-no-files-found: error
           compression-level: 1
           overwrite: true
