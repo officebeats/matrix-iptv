@@ -20,11 +20,24 @@ env:
 
 jobs:
   build:
-    # One Linux runner cross-compiles all three assets: no macOS/Windows
-    # queue roulette, one warm cache, deterministic ~5 minutes.
-    name: Build all release assets
+    # Three Ubuntu runners cross-compile in parallel: no macOS/Windows
+    # queue roulette, one warm shared cache, deterministic <3 minutes.
+    name: Build ${{ matrix.asset }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            asset: matrix-iptv-linux
+            native: true
+          - target: x86_64-pc-windows-gnu
+            asset: matrix-iptv-windows.exe
+            native: false
+          - target: aarch64-apple-darwin
+            asset: matrix-iptv-macos
+            native: false
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
 
@@ -59,34 +72,48 @@ jobs:
         with:
           version: 0.15.2
 
+      - name: Restore cargo-zigbuild
+        id: zigbuild-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-zigbuild
+          key: cargo-zigbuild-v1
+
       - name: Install cargo-zigbuild
+        if: steps.zigbuild-cache.outputs.cache-hit != 'true'
         run: cargo install --locked cargo-zigbuild
 
-      - name: Build and verify all shipped binaries
+      - name: Build and verify the shipped binary
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ASSET: ${{ matrix.asset }}
+          NATIVE: ${{ matrix.native }}
         run: |
-          cargo build --release --locked --bin matrix-iptv --target x86_64-unknown-linux-gnu
-          cargo zigbuild --release --locked --bin matrix-iptv --target x86_64-pc-windows-gnu
-          cargo zigbuild --release --locked --bin matrix-iptv --target aarch64-apple-darwin
-          linux_bin="target/x86_64-unknown-linux-gnu/release/matrix-iptv"
-          actual="$("$linux_bin" --version)"
-          if [[ "$actual" != "matrix-iptv ${RELEASE_TAG#v}" ]]; then
-            echo "::error::Unexpected binary version: $actual"
-            exit 1
+          if [[ "$NATIVE" == "true" ]]; then
+            cargo build --release --locked --bin matrix-iptv --target "$TARGET"
+            binary="target/$TARGET/release/matrix-iptv"
+            actual="$("$binary" --version)"
+            if [[ "$actual" != "matrix-iptv ${RELEASE_TAG#v}" ]]; then
+              echo "::error::Unexpected binary version: $actual"
+              exit 1
+            fi
+          else
+            cargo zigbuild --release --locked --bin matrix-iptv --target "$TARGET"
+            binary="target/$TARGET/release/matrix-iptv"
+            [[ "$ASSET" == *.exe ]] && binary="$binary.exe"
+            file "$binary"
+            if [[ ! -s "$binary" ]]; then
+              echo "::error::Empty binary: $binary"
+              exit 1
+            fi
           fi
-          file target/x86_64-pc-windows-gnu/release/matrix-iptv.exe \
-               target/aarch64-apple-darwin/release/matrix-iptv
-          mv "$linux_bin" target/matrix-iptv-linux
-          mv target/x86_64-pc-windows-gnu/release/matrix-iptv.exe target/matrix-iptv-windows.exe
-          mv target/aarch64-apple-darwin/release/matrix-iptv target/matrix-iptv-macos
+          mv "$binary" "target/$ASSET"
 
       - uses: actions/upload-artifact@v6
         with:
-          name: matrix-iptv-bundle
-          path: |
-            target/matrix-iptv-linux
-            target/matrix-iptv-windows.exe
-            target/matrix-iptv-macos
+          name: ${{ matrix.asset }}
+          path: target/${{ matrix.asset }}
           if-no-files-found: error
           compression-level: 1
           overwrite: true
