@@ -37,11 +37,32 @@ detect_and_export_homebrew_paths() {
     done
 }
 
-# 1. Detect OS
+# 1. Detect OS and CPU before installing dependencies or changing PATH.
 OS="$(uname)"
-BINARY_NAME="matrix-iptv-linux"
+ARCH="$(uname -m)"
+case "$OS" in
+    Darwin)
+        # Under Rosetta, uname -m reports x86_64 even on Apple Silicon.
+        if [[ "$ARCH" != "arm64" && "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" != "1" ]]; then
+            echo -e "${RED}[!] No pre-built macOS binary for $ARCH. Apple Silicon is required.${NC}" >&2
+            exit 1
+        fi
+        BINARY_NAME="matrix-iptv-macos"
+        ;;
+    Linux)
+        if [[ "$ARCH" != "x86_64" ]]; then
+            echo -e "${RED}[!] No pre-built Linux binary for $ARCH. x86-64 is required.${NC}" >&2
+            exit 1
+        fi
+        BINARY_NAME="matrix-iptv-linux"
+        ;;
+    *)
+        echo -e "${RED}[!] Unsupported OS: $OS. This installer supports Apple Silicon macOS and x86-64 Linux.${NC}" >&2
+        exit 1
+        ;;
+esac
+
 if [[ "$OS" == "Darwin" ]]; then
-    BINARY_NAME="matrix-iptv-macos"
     
     # Detect and add Homebrew paths BEFORE checking for mpv
     echo -e "${CYAN}[*] Detecting Homebrew paths...${NC}"
@@ -103,7 +124,6 @@ echo "--------------------------------------------------"
 if [[ "$OS" == "Darwin" ]]; then
     echo -e "${CYAN}Tip: If Matrix IPTV cannot find mpv later, ensure your shell PATH includes Homebrew:${NC}"
     echo -e "  Apple Silicon: ${YELLOW}export PATH=\"/opt/homebrew/bin:\$PATH\"${NC}"
-    echo -e "  Intel Mac:     ${YELLOW}export PATH=\"/usr/local/bin:\$PATH\"${NC}"
     echo -e "(Add the above line to your ~/.zshrc or ~/.bash_profile)"
     echo "--------------------------------------------------"
 fi

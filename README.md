@@ -31,6 +31,9 @@ This project is being actively optimized by **Ernesto "Beats"** with a primary f
 
 **Prerequisite:** Matrix IPTV CLI requires **MPV Player** (for video). Node.js is *not* required — releases are standalone binaries published on GitHub.
 
+**Pre-built binary targets:** Windows x86-64, Apple Silicon macOS (arm64), and Linux x86-64.
+Intel Macs and ARM Linux are not covered by the pre-built binaries; the Mac/Linux installer exits before making changes on unsupported architectures.
+
 #### **Don't have MPV Player?**
 
 - **Windows:** `winget install mpv`
@@ -105,11 +108,11 @@ or dispatch it with the GitHub CLI:
 gh workflow run release.yml --ref main -f tag_name=v4.3.25
 ```
 
-Do not push a tag first. The workflow verifies the versions, cross-compiles all
-three platform binaries on a single Ubuntu runner, checks each one, then creates
-the tag and publishes them together (typically ~5 minutes, no macOS/Windows
-queue waits). On a build or upload failure, use **Re-run failed jobs** to keep
-the artifacts from successful builds.
+Do not push a tag first. The workflow verifies the versions, builds Linux
+natively and cross-compiles Windows on Ubuntu runners, and builds macOS on a
+native macOS runner. It checks each binary before creating the tag and
+publishing all three together. On a build or upload failure, use **Re-run
+failed jobs** to keep the artifacts from successful builds.
 
 ---
 
