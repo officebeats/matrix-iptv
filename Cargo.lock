@@ -1796,7 +1796,7 @@ dependencies = [
 
 [[package]]
 name = "matrix-iptv"
-version = "4.3.25"
+version = "4.3.26"
 dependencies = [
  "anyhow",
  "arboard",
